@@ -166,6 +166,39 @@ def character_bone_crc(root_reader) -> set:
     return set(_collect_nodes(root_reader)[2].keys())
 
 
+def character_parts(env, root_reader) -> list[dict]:
+    """列出角色根下所有可组装部件（SkinnedMeshRenderer），供前端勾选排除。
+    id 为 "cab:path_id"，与 character_to_glb 的 exclude 键一致。"""
+    root_key = _key(root_reader)
+    cache: dict = {}
+    parts: list[dict] = []
+    for reader in env.objects:
+        if reader.type.name != "SkinnedMeshRenderer":
+            continue
+        try:
+            d = reader.read()
+            go = d.m_GameObject.read()
+            tr = _go_transform(go)
+            if not tr or _key(_root_reader(tr, cache)) != root_key:
+                continue
+            cab, pid = _key(reader)
+            mesh = d.m_Mesh.read()
+            vd = getattr(mesh, "m_VertexData", None)
+            verts = getattr(vd, "m_VertexCount", 0)
+            if not verts:
+                continue
+            parts.append({
+                "id": f"{cab}:{pid}",
+                "name": go.m_Name or mesh.m_Name or f"part_{pid}",
+                "mesh": mesh.m_Name or "",
+                "vertices": verts,
+                "bones": len(d.m_Bones),
+            })
+        except Exception:
+            continue
+    return parts
+
+
 def _mesh_primitives(bb, h, material_of_sub):
     pos = [(-v[0], v[1], v[2]) for v in h.m_Vertices]
     acc_pos = bb.add_accessor(
@@ -192,9 +225,13 @@ def _mesh_primitives(bb, h, material_of_sub):
         bone_idx = h.m_BoneIndices
         joints, weights = [], []
         for bi, bw in zip(bone_idx, h.m_BoneWeights):
-            w = [float(x) for x in bw]
+            # Unity 每顶点骨骼影响数可为 1/2/4，glTF JOINTS/WEIGHTS 固定 VEC4 → 补齐/截断
+            j = [int(x) for x in bi][:4]
+            w = [float(x) for x in bw][:4]
+            j += [0] * (4 - len(j))
+            w += [0.0] * (4 - len(w))
             ssum = sum(w) or 1.0
-            joints.append(tuple(int(j) for j in bi))
+            joints.append(tuple(j))
             weights.append(tuple(x / ssum for x in w))
         attrib["JOINTS_0"] = bb.add_accessor(
             struct.pack(f"<{len(joints)*4}B", *(c for v in joints for c in v)),
@@ -354,9 +391,11 @@ def _apply_clip(gltf, nodes, pathmap, bb, clip, pose_time):
 
 
 def character_to_glb(env, root_reader, textured: bool = True,
-                     clip=None, pose_time: float | None = None) -> bytes:
+                     clip=None, pose_time: float | None = None,
+                     exclude: set | None = None) -> bytes:
     nodes, node_index, pathmap = _collect_nodes(root_reader)
     root_key = _key(root_reader)
+    exclude = exclude or set()
 
     bb = _BinBuilder()
     gltf = {
@@ -398,6 +437,8 @@ def character_to_glb(env, root_reader, textured: bool = True,
                                    [mir[0] * rs.x, mir[1] * rs.y, mir[2] * rs.z])
                 nodes[0]["translation"] = [-mir[0], -mir[1], -mir[2]]
                 recentered = True
+            if _key(reader) in exclude:
+                continue
             mesh = d.m_Mesh.read()
             h = MeshHandler(mesh)
             h.process()

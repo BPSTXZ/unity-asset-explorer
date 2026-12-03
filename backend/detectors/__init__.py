@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import struct
 from pathlib import Path
 
@@ -10,6 +11,16 @@ UNITY_MAGIC = (b"UnityFS", b"UnityWeb", b"UnityRaw", b"UnityArchive")
 # 候选 bundle 扩展名：直接纳入清单，扫描阶段 UnityPy 会自动跳过非 bundle 文件，
 # 避免识别期对海量文件逐个打开读魔数（曾导致识别耗时 80s+）
 BUNDLE_EXTS = {".assets", ".unity3d", ".bundle", ".unityweb", ".dat", ".bytes", ".bin"}
+
+# 无扩展名的 Unity SerializedFile 数据文件（PC *_Data 与安卓 assets/bin/Data 顶层），
+# 魔数非 UnityFS，按文件名识别（与 detect_unity 目录扫描一致）
+_UNITY_DATA_NAME = re.compile(
+    r"^(globalgamemanagers(\.build)?|level\d+|sharedassets\d+|resources"
+    r"|unity default resources|unity_builtin_extra)$", re.I)
+
+
+def is_unity_data_name(name: str) -> bool:
+    return bool(_UNITY_DATA_NAME.match(name))
 
 SUPPORTED_ENGINES = {"unity": "Unity", "unreal": "Unreal Engine", "godot": "Godot"}
 
@@ -163,14 +174,16 @@ def detect(path: str) -> dict:
     if not root.exists():
         return {"engine": None, "error": f"路径不存在: {path}"}
     if root.is_file():
-        if root.suffix.lower() in (".apk", ".obb"):
+        from .container import is_zip, CONTAINER_EXTS
+        suf = root.suffix.lower()
+        if suf in CONTAINER_EXTS or is_zip(root):
             r = detect_container(root)
             if r:
                 r["root"] = str(root)
                 r["supported"] = True
                 return r
             return {"engine": None, "error": "容器内未发现可解析的 Unity 资源"}
-        if _is_unity_bundle(root) or root.suffix in (".assets", ".unity3d", ".bundle"):
+        if _is_unity_bundle(root) or suf in (".assets", ".unity3d", ".bundle") or is_unity_data_name(root.name):
             return {
                 "engine": "unity", "engine_label": "Unity", "confidence": "high",
                 "root": str(root),
@@ -178,7 +191,20 @@ def detect(path: str) -> dict:
                 "scripting_backend": "unknown",
                 "data_dir": str(root.parent),
                 "asset_files": [str(root)],
+                "supported": True,
                 "notes": ["单文件模式"],
+            }
+        if suf in (".pak", ".utoc", ".ucas"):
+            return {
+                "engine": "unreal", "engine_label": "Unreal Engine", "confidence": "medium",
+                "root": str(root), "asset_files": [str(root)], "supported": False,
+                "notes": ["Unreal 解析适配器尚未接入（规划中：CUE4Parse CLI）"],
+            }
+        if suf == ".pck":
+            return {
+                "engine": "godot", "engine_label": "Godot", "confidence": "medium",
+                "root": str(root), "asset_files": [str(root)], "supported": False,
+                "notes": ["Godot 解析适配器尚未接入"],
             }
         return {"engine": None, "error": "无法识别该文件类型"}
     for fn in (detect_container, detect_unity, detect_unreal, detect_godot):

@@ -12,7 +12,7 @@ import zipfile
 from pathlib import Path
 
 UNITY_MAGIC = (b"UnityFS", b"UnityWeb", b"UnityRaw", b"UnityArchive")
-CONTAINER_EXTS = {".apk", ".obb"}
+CONTAINER_EXTS = {".apk", ".obb", ".zip", ".aab", ".xapk", ".apks", ".ipa"}
 BUNDLE_EXTS = {".assets", ".unity3d", ".bundle", ".resource", ".ress",
                ".split0", ".split1", ".split2", ".split3"}
 DATA_NAMES = {"unity default resources", "globalgamemanagers",
@@ -36,9 +36,10 @@ def is_zip(path) -> bool:
 
 
 def find_containers(root: Path) -> list[Path]:
-    """浅层查找 apk/obb（顶层 + 两级子目录），避免对大型 PC 游戏目录全量遍历。"""
+    """浅层查找 apk/obb（顶层 + 两级子目录），避免对大型 PC 游戏目录全量遍历。
+    单文件选择额外接受任意 ZIP 魔数文件（zip/aab/xapk 等改名容器）。"""
     if root.is_file():
-        return [root] if root.suffix.lower() in CONTAINER_EXTS else []
+        return [root] if (root.suffix.lower() in CONTAINER_EXTS or is_zip(root)) else []
     found: list[Path] = []
     for pat in ("*.apk", "*.obb", "*/*.apk", "*/*.obb", "*/*/*.apk", "*/*/*.obb"):
         found.extend(root.glob(pat))

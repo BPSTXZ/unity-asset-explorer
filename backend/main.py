@@ -23,10 +23,11 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from .detectors import detect
+from .detectors import detect, _is_unity_bundle, is_unity_data_name
 from .parsers.unity_parser import ScanJob
 from .exporters.gltf import mesh_to_glb, animation_to_glb, animation_info, humanoid_export
-from .exporters.character import character_to_glb, mesh_to_glb_textured, character_bone_crc
+from .exporters.character import character_to_glb, mesh_to_glb_textured, character_bone_crc, character_parts
+from .exporters.model3d import glb_to_3mf, glb_to_obj
 from .paths import CACHE_DIR, EXPORT_DIR, FRONTEND_DIR
 from . import glossary
 from . import translate
@@ -343,16 +344,18 @@ class ExportReq(BaseModel):
 
 # ---------- 目录浏览（文件夹 / 文件选择） ----------
 
-# 选择器中可直接选中的资源文件类型（安卓容器 + Unity bundle）
+# 选择器中「资源文件」判定：安卓容器 + Unity bundle + ZIP 系容器 + Unreal/Godot（识别但暂不支持解析）
 SELECTABLE_FILE_EXTS = {
     ".apk", ".obb", ".assets", ".unity3d", ".bundle", ".unityweb",
     ".dat", ".bytes", ".bin", ".resource", ".ress",
     ".split0", ".split1", ".split2", ".split3",
+    ".zip", ".aab", ".xapk", ".apks", ".ipa",
+    ".pak", ".utoc", ".ucas", ".pck",
 }
 
 
 @app.get("/api/fs/list")
-def api_fs_list(path: str | None = None):
+def api_fs_list(path: str | None = None, all: bool = True):
     if not path:
         drives = []
         for letter in string.ascii_uppercase:
@@ -370,8 +373,14 @@ def api_fs_list(path: str | None = None):
                 continue
             if child.is_dir():
                 entries.append({"name": child.name, "path": str(child), "type": "dir"})
-            elif child.suffix.lower() in SELECTABLE_FILE_EXTS:
-                entries.append({"name": child.name, "path": str(child), "type": "file"})
+            elif child.is_file():
+                ext = child.suffix.lower()
+                # 无扩展名文件：UnityFS 魔数 或 已知 Unity 数据文件名（level*/globalgamemanagers 等 SerializedFile）
+                resource = ext in SELECTABLE_FILE_EXTS or (
+                    ext == "" and (_is_unity_bundle(child) or is_unity_data_name(child.name)))
+                if all or resource:
+                    entries.append({"name": child.name, "path": str(child),
+                                    "type": "file", "resource": resource})
     except PermissionError:
         pass
     return {"path": str(p), "parent": str(p.parent) if p.parent != p else None,
@@ -771,8 +780,30 @@ def api_thumbnail(aid: int):
     return FileResponse(png, media_type="image/png")
 
 
+def _parse_exclude(s: str) -> set:
+    """把前端 "cab:pid,cab:pid" 排除串解析为 (cab, pid) 集合。"""
+    out = set()
+    for tok in (s or "").split(","):
+        tok = tok.strip()
+        if ":" not in tok:
+            continue
+        cab, pid = tok.rsplit(":", 1)
+        try:
+            out.add((cab, int(pid)))
+        except ValueError:
+            continue
+    return out
+
+
+def _exclude_tag(ex: set) -> str:
+    if not ex:
+        return ""
+    joined = ",".join(sorted(f"{c}:{p}" for c, p in ex))
+    return "_x" + hashlib.md5(joined.encode()).hexdigest()[:8]
+
+
 @app.get("/api/preview/{aid}")
-def api_preview(aid: int, refresh: bool = False, textured: bool = False):
+def api_preview(aid: int, refresh: bool = False, textured: bool = False, exclude: str = ""):
     if aid < 0 or aid >= len(_state["assets"]):
         raise HTTPException(404, "资源不存在，请先扫描")
     tname = _state["assets"][aid]["type"]
@@ -805,11 +836,12 @@ def api_preview(aid: int, refresh: bool = False, textured: bool = False):
         return FileResponse(glb, media_type="model/gltf-binary")
 
     if tname == "Character":
+        ex = _parse_exclude(exclude)
         suffix = "_tex.glb" if textured else "_plain.glb"
-        glb = CACHE_DIR / f"{aid}_{reader.path_id}{suffix}"
+        glb = CACHE_DIR / f"{aid}_{reader.path_id}{_exclude_tag(ex)}{suffix}"
         if refresh or not glb.exists():
             env = _load_env_deps(meta["file_path"]) if textured else _load_env(meta["file_path"])
-            glb.write_bytes(character_to_glb(env, reader, textured=textured))
+            glb.write_bytes(character_to_glb(env, reader, textured=textured, exclude=ex))
         return FileResponse(glb, media_type="model/gltf-binary")
 
     if tname == "AnimationClip":
@@ -1002,6 +1034,16 @@ class ClipMatchJob:
 _clip_jobs: dict[int, ClipMatchJob] = {}
 
 
+@app.get("/api/character_parts/{aid}")
+def api_character_parts(aid: int):
+    meta, reader = _get_reader(aid, deps=True)
+    if meta["type"] != "Character":
+        raise HTTPException(400, "非角色资源")
+    env = _load_env_deps(meta["file_path"])
+    parts = character_parts(env, reader)
+    return {"parts": parts, "total": len(parts)}
+
+
 @app.get("/api/character_clips/{aid}")
 def api_character_clips(aid: int, refresh: bool = False):
     meta, reader = _get_reader(aid)
@@ -1055,9 +1097,18 @@ def api_character_bind(aid: int, req: BindReq):
     return {"binds": _resolve_clips(entries)}
 
 
+def _model_response(glb: bytes, fmt: str):
+    if fmt == "obj":
+        return Response(glb_to_obj(glb), media_type="text/plain; charset=utf-8")
+    if fmt == "3mf":
+        return Response(glb_to_3mf(glb), media_type="model/3mf")
+    return Response(glb, media_type="model/gltf-binary")
+
+
 @app.get("/api/character_anim/{aid}")
 def api_character_anim(aid: int, clip: int, textured: bool = False,
-                       pose: float | None = None, refresh: bool = False):
+                       pose: float | None = None, refresh: bool = False, exclude: str = "",
+                       format: str = "glb"):
     meta, reader = _get_reader(aid, deps=textured)
     if meta["type"] != "Character":
         raise HTTPException(400, "非角色资源")
@@ -1068,17 +1119,20 @@ def api_character_anim(aid: int, clip: int, textured: bool = False,
         clip_data = creader.read()
     except Exception as e:
         raise HTTPException(500, f"动画读取失败: {e}")
+    ex = _parse_exclude(exclude)
     env = _load_env_deps(meta["file_path"]) if textured else _load_env(meta["file_path"])
     try:
         if pose is not None:
             glb = character_to_glb(env, reader, textured=textured,
-                                   clip=clip_data, pose_time=pose)
-            return Response(glb, media_type="model/gltf-binary")
+                                   clip=clip_data, pose_time=pose, exclude=ex)
+            return _model_response(glb, format)
         suffix = "_tex" if textured else "_plain"
-        cache = CACHE_DIR / f"{aid}_{reader.path_id}_anim{clip}{suffix}.glb"
+        cache = CACHE_DIR / f"{aid}_{reader.path_id}_anim{clip}{_exclude_tag(ex)}{suffix}.glb"
         if refresh or not cache.exists():
-            cache.write_bytes(character_to_glb(env, reader, textured=textured, clip=clip_data))
-        return FileResponse(cache, media_type="model/gltf-binary")
+            cache.write_bytes(character_to_glb(env, reader, textured=textured, clip=clip_data, exclude=ex))
+        if format == "glb":
+            return FileResponse(cache, media_type="model/gltf-binary")
+        return _model_response(cache.read_bytes(), format)
     except ValueError as e:
         raise HTTPException(404, str(e))
 
@@ -1866,16 +1920,29 @@ class ExportJob:
                     if tname in ("Texture2D", "Sprite", "Cubemap"):
                         self._write(tname, name, ".png", _texture_png(data))
                     elif tname == "Mesh":
-                        if "glb" in self.mesh_formats:
-                            self._write(tname, name, ".glb", mesh_to_glb(data))
+                        need_glb = "glb" in self.mesh_formats
+                        need_3mf = "3mf" in self.mesh_formats
+                        glb = mesh_to_glb(data) if (need_glb or need_3mf) else None
+                        if need_glb:
+                            self._write(tname, name, ".glb", glb)
                         if "obj" in self.mesh_formats:
                             obj = data.export()
                             if obj:
                                 self._write(tname, name, ".obj", obj)
+                        if need_3mf:
+                            self._write(tname, name, ".3mf", glb_to_3mf(glb))
                     elif tname == "Character":
-                        _, reader = _get_reader(aid, deps=True)
-                        self._write(tname, name, ".glb",
-                                    character_to_glb(_load_env_deps(meta["file_path"]), reader))
+                        fmts = self.mesh_formats
+                        if any(f in fmts for f in ("glb", "obj", "3mf")):
+                            _, reader = _get_reader(aid, deps=True)
+                            glb = character_to_glb(_load_env_deps(meta["file_path"]), reader,
+                                                   textured="glb" in fmts)
+                            if "glb" in fmts:
+                                self._write(tname, name, ".glb", glb)
+                            if "obj" in fmts:
+                                self._write(tname, name, ".obj", glb_to_obj(glb))
+                            if "3mf" in fmts:
+                                self._write(tname, name, ".3mf", glb_to_3mf(glb))
                     elif tname == "AnimationClip":
                         glb = animation_to_glb(data)
                         if glb:

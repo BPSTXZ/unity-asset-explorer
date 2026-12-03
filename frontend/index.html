@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Asset Explorer · 游戏资源提取</title>
-<link rel="stylesheet" href="/style.css?v=24">
+<link rel="stylesheet" href="/style.css?v=27">
 <script type="importmap">
 {
   "imports": {
@@ -88,6 +88,11 @@
         <button id="animPlay" class="btn small" disabled>播放</button>
         <input id="animSeek" type="range" min="0" max="1000" value="0" disabled>
         <span id="animTime">--</span>
+        <select id="animExportFmt" class="anim-fmt" title="导出当前帧的格式">
+          <option value="glb">GLB</option>
+          <option value="obj">OBJ</option>
+          <option value="3mf">3MF</option>
+        </select>
         <button id="animExportFrame" class="btn small primary" disabled>导出当前帧</button>
         <button id="animClose" class="btn small ghost">退出动画</button>
       </div>
@@ -100,6 +105,18 @@
         <div id="animScanState" class="anim-scan"></div>
         <div id="animList" class="anim-list"></div>
       </div>
+    </div>
+    <div id="partsPanel" class="parts-panel hidden">
+      <div class="parts-head">
+        <span class="parts-title">当前部件 <b id="partsCount">0</b></span>
+        <div class="parts-tools">
+          <button id="partsAll" class="btn small ghost">全选</button>
+          <button id="partsNone" class="btn small ghost">全不选</button>
+          <button id="partsClose" class="btn small ghost" title="关闭">✕</button>
+        </div>
+      </div>
+      <div id="partsList" class="parts-list"></div>
+      <div class="parts-foot">取消勾选的部件不组装到角色展示</div>
     </div>
     <div id="previewMeta"></div>
   </section>
@@ -122,7 +139,7 @@
         </div>
       </div>
       <div class="home-formats">
-        <span class="fmt-chip">Unity PC 目录</span><span class="fmt-chip">APK</span><span class="fmt-chip">OBB</span><span class="fmt-chip">AssetBundle</span>
+        <span class="fmt-chip">Unity PC 目录</span><span class="fmt-chip">APK</span><span class="fmt-chip">OBB</span><span class="fmt-chip">ZIP 容器</span><span class="fmt-chip">AssetBundle</span>
       </div>
     </div>
     <div class="home-recent">
@@ -149,6 +166,7 @@
     <div class="folder-bar">
       <button id="folderUp" class="btn small">↑ 上级</button>
       <button id="folderDrives" class="btn small">此电脑</button>
+      <label class="folder-toggle" title="勾选后只显示可解析的资源文件；取消勾选显示全部文件"><input type="checkbox" id="folderResOnly"> 仅资源文件</label>
       <span id="folderPath" class="folder-path"></span>
     </div>
     <ul id="folderList" class="folder-list"></ul>
@@ -166,6 +184,7 @@
     <label class="row">模型格式
       <span><input type="checkbox" id="fmtGlb" checked> GLB</span>
       <span><input type="checkbox" id="fmtObj" checked> OBJ</span>
+      <span><input type="checkbox" id="fmt3mf"> 3MF</span>
     </label>
     <div id="exportProgress" class="progress hidden"><div class="bar"></div><span class="label"></span></div>
     <div id="exportErrors"></div>
@@ -326,6 +345,6 @@
 </div>
 
 <div id="toast" class="hidden"></div>
-<script type="module" src="/app.js?v=46"></script>
+<script type="module" src="/app.js?v=50"></script>
 </body>
 </html>

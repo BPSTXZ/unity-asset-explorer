@@ -22,7 +22,10 @@ const state = {
   sortKey: null, sortDir: 1, thumbs: false,
   selected: new Set(), current: null, scanTimer: null, exportTimer: null, exportIds: [],
   favMode: false, favType: null, favorites: [], favIds: new Set(), favPending: null, favRenameKey: null,
+  charParts: {},
 };
+
+let partsAid = null, partsTextured = false, partsTimer = null, partsAsset = null;
 
 function toast(msg, err = false) {
   const t = $('toast');
@@ -96,7 +99,10 @@ async function openFolder(startPath) {
   await loadFolder(startPath || null);
 }
 async function loadFolder(path) {
-  const d = await (await api('/api/fs/list' + (path ? '?path=' + encodeURIComponent(path) : ''))).json();
+  const qs = new URLSearchParams();
+  if (path) qs.set('path', path);
+  qs.set('all', $('folderResOnly').checked ? '0' : '1');
+  const d = await (await api('/api/fs/list?' + qs)).json();
   folderCur = d.path;
   $('folderPath').textContent = d.path || '此电脑';
   $('folderUp').disabled = !d.parent;
@@ -105,8 +111,9 @@ async function loadFolder(path) {
   if (!d.entries.length) ul.innerHTML = '<li class="empty">（空目录）</li>';
   for (const e of d.entries) {
     const li = document.createElement('li');
-    const ico = e.type === 'drive' ? '💽' : e.type === 'file' ? '📦' : '📁';
+    const ico = e.type === 'drive' ? '💽' : e.type === 'file' ? (e.resource ? '📦' : '📄') : '📁';
     li.innerHTML = `<span class="ico">${ico}</span><span>${esc(e.name)}</span>`;
+    if (e.type === 'file' && !e.resource) li.classList.add('dim');
     li.ondblclick = () => {
       if (e.type === 'file') chooseFolderEntry(e.path);
       else loadFolder(e.path);
@@ -119,6 +126,7 @@ async function loadFolder(path) {
     ul.appendChild(li);
   }
 }
+$('folderResOnly').onchange = () => loadFolder(folderCur);
 $('btnBrowse').onclick = () => openFolder($('pathInput').value.trim() || null);
 $('folderUp').onclick = () => loadFolder(folderCur ? parentOf(folderCur) : null);
 $('folderDrives').onclick = () => loadFolder(null);
@@ -656,7 +664,7 @@ function initViewer() {
   const fill = new THREE.DirectionalLight(0x88aaff, 0.7); fill.position.set(-4, 2, -3); scene.add(fill);
   const grid = new THREE.GridHelper(10, 20, 0x334455, 0x2a2e37); scene.add(grid);
   const root = new THREE.Group(); scene.add(root);
-  const v = { renderer, scene, camera, controls, root, grid, mixer: null, boneViz: null, wireframe: false, current: null };
+  const v = { renderer, scene, camera, controls, root, grid, mixer: null, boneViz: null, current: null };
   // 按包围球 + 水平/垂直视场角中较小者计算取景距离，窄画布也不会裁切模型
   v.fitDistance = () => {
     const fovV = THREE.MathUtils.degToRad(camera.fov);
@@ -746,6 +754,10 @@ async function showMeshPreview(a, token, opts = {}) {
   const q = [];
   if (refresh) q.push('refresh=1');
   if (textured) q.push('textured=1');
+  if (a.type === 'Character') {
+    const ex = state.charParts[a.id]?.excluded;
+    if (ex && ex.size) q.push('exclude=' + encodeURIComponent([...ex].join(',')));
+  }
   const url = `/api/preview/${a.id}` + (q.length ? '?' + q.join('&') : '');
   let gltf;
   try {
@@ -759,11 +771,6 @@ async function showMeshPreview(a, token, opts = {}) {
     hidePreviewLoading();
   }
   const actions = [
-    { label: '线框', fn: (btn) => {
-      v.wireframe = !v.wireframe;
-      gltf.scene.traverse(o => { if (o.isMesh) o.material.wireframe = v.wireframe; });
-      btn.classList.toggle('primary', v.wireframe);
-    }},
     { label: '重置视角', fn: () => v.current && v.frame(v.current) },
   ];
   if (a.type === 'Character') {
@@ -777,6 +784,9 @@ async function showMeshPreview(a, token, opts = {}) {
       }
     }});
     actions.unshift({ label: '动画播放', fn: () => openAnimPanel(a, textured) });
+    const hidden = state.charParts[a.id]?.excluded?.size || 0;
+    actions.unshift({ label: hidden ? `当前部件·隐${hidden}` : '当前部件',
+                      fn: (btn) => togglePartsPanel(a, textured, btn) });
   }
   if (a.type === 'Mesh' || a.type === 'Character') {
     actions.unshift({ label: textured ? '素模' : '材质贴图', fn: async (btn) => {
@@ -790,6 +800,7 @@ async function showMeshPreview(a, token, opts = {}) {
     }});
   }
   setPreviewActions(a, actions);
+  if (a.type === 'Character') syncPartsBtn(a);
 }
 function buildBoneViz(v, scene) {
   const nodes = [];
@@ -881,6 +892,114 @@ function setPreviewActions(a, extra = []) {
   exp.onclick = () => openExportDialog([a.id]);
   box.appendChild(exp);
 }
+
+// ---------------- 角色当前部件 ----------------
+function partsExcludeQuery(aid) {
+  const ex = state.charParts[aid]?.excluded;
+  return ex && ex.size ? '&exclude=' + encodeURIComponent([...ex].join(',')) : '';
+}
+function syncPartsBtn(a) {
+  const open = partsAid === a.id && !$('partsPanel').classList.contains('hidden');
+  [...$('previewActions').children].forEach(b => {
+    if (b.textContent.startsWith('当前部件')) b.classList.toggle('primary', open);
+  });
+}
+async function togglePartsPanel(a, textured, btn) {
+  const panel = $('partsPanel');
+  if (partsAid === a.id && !panel.classList.contains('hidden')) {
+    panel.classList.add('hidden'); syncPartsBtn(a); return;
+  }
+  partsAid = a.id; partsAsset = a; partsTextured = textured;
+  panel.classList.remove('hidden');
+  syncPartsBtn(a);
+  let rec = state.charParts[a.id];
+  if (!rec) {
+    $('partsCount').textContent = '…';
+    $('partsList').innerHTML = '<div class="parts-empty">加载部件…</div>';
+    try {
+      const d = await (await api(`/api/character_parts/${a.id}`)).json();
+      if (partsAid !== a.id) return;
+      rec = state.charParts[a.id] = { parts: d.parts || [], excluded: new Set() };
+    } catch (e) {
+      $('partsList').innerHTML = `<div class="parts-empty">加载失败：${esc(e.message)}</div>`;
+      return;
+    }
+  }
+  renderPartsList(a);
+}
+function renderPartsList(a) {
+  const rec = state.charParts[a.id];
+  const list = $('partsList');
+  if (!rec) { list.innerHTML = ''; $('partsCount').textContent = '0'; return; }
+  $('partsCount').textContent = rec.parts.length;
+  list.innerHTML = '';
+  if (!rec.parts.length) {
+    list.innerHTML = '<div class="parts-empty">该角色无可拆分部件</div>';
+    return;
+  }
+  for (const p of rec.parts) {
+    const off = rec.excluded.has(p.id);
+    const row = document.createElement('label');
+    row.className = 'parts-row' + (off ? ' off' : '');
+    const cb = document.createElement('input');
+    cb.type = 'checkbox'; cb.checked = !off;
+    cb.onchange = () => {
+      if (cb.checked) rec.excluded.delete(p.id); else rec.excluded.add(p.id);
+      row.classList.toggle('off', !cb.checked);
+      schedulePartsApply(a);
+    };
+    const nm = document.createElement('span');
+    nm.className = 'parts-name'; nm.textContent = p.name; nm.title = p.mesh || p.name;
+    const meta = document.createElement('span');
+    meta.className = 'parts-meta';
+    meta.textContent = `${Number(p.vertices).toLocaleString()} 顶点` + (p.bones ? ` · ${p.bones} 骨` : '');
+    row.append(cb, nm, meta);
+    list.appendChild(row);
+  }
+}
+function schedulePartsApply(a) {
+  clearTimeout(partsTimer);
+  partsTimer = setTimeout(() => applyPartsSelection(a), 160);
+}
+async function applyPartsSelection(a) {
+  const rec = state.charParts[a.id];
+  if (!rec) return;
+  if (rec.parts.length && rec.excluded.size >= rec.parts.length) {
+    hideAnimPanel();
+    destroyViewerCanvas();
+    $('previewBody').innerHTML =
+      '<div class="placeholder">所有部件已取消勾选<br>勾选任意部件以重新组装角色</div>';
+    syncPartsBtn(a);
+    return;
+  }
+  try {
+    if (anim.active && anim.charId === a.id && anim.clipId != null) {
+      await loadClip(anim.clipId, anim.clipName);
+    } else {
+      const textured = anim.active && anim.charId === a.id ? anim.textured : partsTextured;
+      await showMeshPreview(a, ++previewToken, { textured });
+    }
+  } catch (e) {
+    toast('部件更新失败：' + e.message, true);
+  }
+  syncPartsBtn(a);
+}
+$('partsAll').onclick = () => {
+  const rec = state.charParts[partsAid];
+  if (!rec || !partsAsset) return;
+  rec.excluded.clear();
+  renderPartsList(partsAsset); schedulePartsApply(partsAsset);
+};
+$('partsNone').onclick = () => {
+  const rec = state.charParts[partsAid];
+  if (!rec || !partsAsset) return;
+  rec.excluded = new Set(rec.parts.map(p => p.id));
+  renderPartsList(partsAsset); schedulePartsApply(partsAsset);
+};
+$('partsClose').onclick = () => {
+  $('partsPanel').classList.add('hidden');
+  if (partsAsset) syncPartsBtn(partsAsset);
+};
 
 // ---------------- 角色动画播放 ----------------
 function hideAnimPanel() {
@@ -990,7 +1109,7 @@ async function loadClip(id, name) {
   $('animClipBtn').textContent = '加载中…';
   const v = viewer || initViewer();
   try {
-    const url = `/api/character_anim/${anim.charId}?clip=${id}&textured=${anim.textured ? 1 : 0}`;
+    const url = `/api/character_anim/${anim.charId}?clip=${id}&textured=${anim.textured ? 1 : 0}` + partsExcludeQuery(anim.charId);
     const gltf = await parseGLB(await (await api(url)).arrayBuffer());
     if (token !== previewToken || !anim.active) return;
     v.clear();
@@ -1032,15 +1151,17 @@ async function exportCurrentFrame() {
   const btn = $('animExportFrame');
   btn.disabled = true; const old = btn.textContent; btn.textContent = '导出中…';
   try {
+    const fmt = $('animExportFmt').value || 'glb';
     const url = `/api/character_anim/${anim.charId}?clip=${anim.clipId}&pose=${t.toFixed(4)}` +
-      `&textured=${anim.textured ? 1 : 0}`;
+      `&textured=${anim.textured ? 1 : 0}&format=${fmt}` + partsExcludeQuery(anim.charId);
     const buf = await (await api(url)).arrayBuffer();
+    const mime = { glb: 'model/gltf-binary', obj: 'text/plain', '3mf': 'model/3mf' }[fmt] || 'application/octet-stream';
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob([buf], { type: 'model/gltf-binary' }));
-    a.download = `${state.current?.name || 'character'}_${anim.clipName}_t${t.toFixed(2)}.glb`;
+    a.href = URL.createObjectURL(new Blob([buf], { type: mime }));
+    a.download = `${state.current?.name || 'character'}_${anim.clipName}_t${t.toFixed(2)}.${fmt}`;
     a.click();
     URL.revokeObjectURL(a.href);
-    toast('已导出当前帧姿态');
+    toast(`已导出当前帧姿态（${fmt.toUpperCase()}）`);
   } catch (e) { toast('导出失败：' + e.message, true); }
   btn.disabled = false; btn.textContent = old;
 }
@@ -1080,6 +1201,7 @@ $('animClose').onclick = closeAnim;
 let previewToken = 0;
 async function showPreview(a) {
   const token = ++previewToken;
+  if (a.id !== partsAid) $('partsPanel').classList.add('hidden');
   $('previewTitle').textContent = `${a.name}（${zh(a.type)}）`;
   $('previewMeta').innerHTML =
     `<b>${zh(a.type)} ${a.type}</b> · ${fmtSize(a.size)} · 来源 ${a.file}` +
@@ -1159,6 +1281,7 @@ $('btnExportStart').onclick = async () => {
   const formats = [];
   if ($('fmtGlb').checked) formats.push('glb');
   if ($('fmtObj').checked) formats.push('obj');
+  if ($('fmt3mf').checked) formats.push('3mf');
   try {
     const d = await (await postJson('/api/export', {
       ids: state.exportIds, out_dir: $('exportDir').value.trim() || null, mesh_formats: formats,
