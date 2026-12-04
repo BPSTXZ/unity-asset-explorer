@@ -225,9 +225,26 @@ td.dim { color: var(--dim); font-size: 12px; max-width: 180px; overflow: hidden;
 .parts-row input { accent-color: var(--accent); cursor: pointer; flex-shrink: 0; }
 .parts-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
 .parts-meta { font-size: 11px; color: var(--dim); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.parts-row select.parts-subdiv {
+  flex-shrink: 0; width: 56px; padding: 1px 2px; font-size: 11px; border-radius: 4px;
+  border: 1px solid var(--border); background: var(--bg); color: var(--dim); cursor: pointer;
+}
+.parts-row select.parts-subdiv.lv { border-color: var(--accent); color: var(--accent); }
+.parts-row select.parts-subdiv:focus { outline: none; }
 .parts-row.off .parts-name { color: var(--dim); text-decoration: line-through; }
 .parts-row.off .parts-meta { opacity: .55; }
 .parts-empty { padding: 14px 10px; color: var(--dim); font-size: 12px; text-align: center; }
+#previewActions .quick-subdiv {
+  display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 7px;
+  border: 1px solid var(--border); border-radius: 6px; background: var(--panel2);
+  color: var(--dim); font-size: 12px; white-space: nowrap;
+}
+#previewActions .quick-subdiv select {
+  border: none; background: transparent; color: inherit; font-size: 12px;
+  cursor: pointer; outline: none; padding: 0;
+}
+#previewActions .quick-subdiv select.lv { color: var(--accent); font-weight: 600; }
+#previewMeta .subdiv-badge { color: var(--accent); font-variant-numeric: tabular-nums; }
 .parts-foot {
   padding: 6px 10px; border-top: 1px solid var(--border);
   font-size: 11px; color: var(--dim); background: var(--panel2);
@@ -310,6 +327,10 @@ td.dim { color: var(--dim); font-size: 12px; max-width: 180px; overflow: hidden;
   border: 1px solid var(--border); background: var(--bg); color: var(--text);
 }
 .dialog-box label.row { display: flex; align-items: center; gap: 14px; }
+.dialog-box label.row select {
+  padding: 6px 8px; border-radius: 6px; font-size: 12px;
+  border: 1px solid var(--border); background: var(--bg); color: var(--text);
+}
 .dialog-box .progress { width: 100%; margin: 10px 0; }
 #exportErrors { color: var(--danger); font-size: 12px; max-height: 100px; overflow-y: auto; }
 .dialog-btns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }

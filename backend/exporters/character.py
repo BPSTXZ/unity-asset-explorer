@@ -462,7 +462,10 @@ def character_to_glb(env, root_reader, textured: bool = True,
             prims = _mesh_primitives(bb, h, mat_of)
             if not prims:
                 continue
-            gltf["meshes"].append({"name": mesh.m_Name, "primitives": prims})
+            cab, pid = _key(reader)
+            # extras.part 供导出时按部件细分（与 character_parts 的 id 一致）
+            gltf["meshes"].append({"name": mesh.m_Name, "primitives": prims,
+                                   "extras": {"part": f"{cab}:{pid}"}})
             mesh_idx = len(gltf["meshes"]) - 1
 
             node_idx = node_index.get(_key(tr))

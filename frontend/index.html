@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Asset Explorer · 游戏资源提取</title>
-<link rel="stylesheet" href="/style.css?v=27">
+<link rel="stylesheet" href="/style.css?v=33">
 <script type="importmap">
 {
   "imports": {
@@ -93,7 +93,7 @@
           <option value="obj">OBJ</option>
           <option value="3mf">3MF</option>
         </select>
-        <button id="animExportFrame" class="btn small primary" disabled>导出当前帧</button>
+        <button id="animExportFrame" class="btn small primary" disabled title="导出当前帧（细分等级跟随批量导出面板设置）">导出当前帧</button>
         <button id="animClose" class="btn small ghost">退出动画</button>
       </div>
       <div id="animDropdown" class="anim-dropdown hidden">
@@ -116,7 +116,7 @@
         </div>
       </div>
       <div id="partsList" class="parts-list"></div>
-      <div class="parts-foot">取消勾选的部件不组装到角色展示</div>
+      <div class="parts-foot">取消勾选的部件不组装；右侧 ×4 / ×16 / ×64 为该部件细分等级：改完立即按新网格重渲染，导出 OBJ / 3MF 同样生效</div>
     </div>
     <div id="previewMeta"></div>
   </section>
@@ -186,6 +186,16 @@
       <span><input type="checkbox" id="fmtObj" checked> OBJ</span>
       <span><input type="checkbox" id="fmt3mf"> 3MF</span>
     </label>
+    <label class="row">细分精度
+      <select id="exportSubdiv">
+        <option value="0" selected>原始（不细分）</option>
+        <option value="1">1 级 · 面数 ×4</option>
+        <option value="2">2 级 · 面数 ×16</option>
+        <option value="3">3 级 · 面数 ×64</option>
+      </select>
+      <span><input type="checkbox" id="exportSmooth" checked> 平滑（Loop）</span>
+    </label>
+    <p class="edit-note">尺寸单位：OBJ / 3MF 为毫米（3MF 原生 mm、Z-up）；GLB 遵循 glTF 规范为米值（1 单位 = 1 米，<code>asset.extras</code> 标注）。细分仅作用于 OBJ / 3MF：低模曲面更圆滑、打印更细腻；取消「平滑」则用线性细分保留棱角（硬表面）。</p>
     <div id="exportProgress" class="progress hidden"><div class="bar"></div><span class="label"></span></div>
     <div id="exportErrors"></div>
     <div class="dialog-btns">
@@ -345,6 +355,6 @@
 </div>
 
 <div id="toast" class="hidden"></div>
-<script type="module" src="/app.js?v=50"></script>
+<script type="module" src="/app.js?v=59"></script>
 </body>
 </html>

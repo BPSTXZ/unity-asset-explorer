@@ -22,10 +22,11 @@ const state = {
   sortKey: null, sortDir: 1, thumbs: false,
   selected: new Set(), current: null, scanTimer: null, exportTimer: null, exportIds: [],
   favMode: false, favType: null, favorites: [], favIds: new Set(), favPending: null, favRenameKey: null,
-  charParts: {},
+  charParts: {}, meshSubdiv: new Map(),
 };
 
 let partsAid = null, partsTextured = false, partsTimer = null, partsAsset = null;
+let curTextured = false, partsPreviewTimer = null;
 
 function toast(msg, err = false) {
   const t = $('toast');
@@ -664,7 +665,8 @@ function initViewer() {
   const fill = new THREE.DirectionalLight(0x88aaff, 0.7); fill.position.set(-4, 2, -3); scene.add(fill);
   const grid = new THREE.GridHelper(10, 20, 0x334455, 0x2a2e37); scene.add(grid);
   const root = new THREE.Group(); scene.add(root);
-  const v = { renderer, scene, camera, controls, root, grid, mixer: null, boneViz: null, current: null };
+  const v = { renderer, scene, camera, controls, root, grid, mixer: null, boneViz: null, current: null,
+              wireframe: false };
   // 按包围球 + 水平/垂直视场角中较小者计算取景距离，窄画布也不会裁切模型
   v.fitDistance = () => {
     const fovV = THREE.MathUtils.degToRad(camera.fov);
@@ -698,7 +700,17 @@ function initViewer() {
       });
     }
   };
-  v.frame = (obj) => {
+  v.applyWireframe = () => {
+    const on = !!v.wireframe;
+    v.root.traverse(o => {
+      if (!o.isMesh || !o.material || o.userData.noWireframe) return;
+      (Array.isArray(o.material) ? o.material : [o.material]).forEach(m => {
+        if (m && 'wireframe' in m) m.wireframe = on;
+      });
+    });
+  };
+  v.toggleWireframe = () => { v.wireframe = !v.wireframe; v.applyWireframe(); return v.wireframe; };
+  v.frame = (obj, keepCam = false) => {
     v.current = obj;
     const box = new THREE.Box3().setFromObject(obj);
     if (box.isEmpty()) return;
@@ -709,6 +721,7 @@ function initViewer() {
     v._radius = size.length() / 2 || 1;
     v.grid.scale.setScalar(maxDim / 10);
     v.grid.position.y = -size.y / 2;
+    if (keepCam) return;   // 切换细分级别时保持视角，只重新居中
     const dist = v.fitDistance();
     camera.position.set(dist * 0.55, dist * 0.4, dist * 0.73);
     camera.near = maxDim / 1000; camera.far = maxDim * 100 + dist * 2;
@@ -747,7 +760,8 @@ function hidePreviewLoading() {
   document.getElementById('previewLoading')?.remove();
 }
 async function showMeshPreview(a, token, opts = {}) {
-  const { refresh = false, textured = false } = opts;
+  const { refresh = false, textured = false, keepView = false } = opts;
+  curTextured = textured;
   hideAnimPanel();
   const v = mountCanvas();
   showPreviewLoading(textured ? '贴图加载中…' : '模型加载中…');
@@ -758,6 +772,9 @@ async function showMeshPreview(a, token, opts = {}) {
     const ex = state.charParts[a.id]?.excluded;
     if (ex && ex.size) q.push('exclude=' + encodeURIComponent([...ex].join(',')));
   }
+  // 已设细分等级 → 预览直接渲染细分后的网格（与导出几何一致）
+  const pl = previewPartLevels(a);
+  if (Object.keys(pl).length) q.push('part_levels=' + encodeURIComponent(JSON.stringify(pl)));
   const url = `/api/preview/${a.id}` + (q.length ? '?' + q.join('&') : '');
   let gltf;
   try {
@@ -766,11 +783,15 @@ async function showMeshPreview(a, token, opts = {}) {
     if (token !== previewToken) return;
     v.clear();
     v.root.add(gltf.scene);
-    v.frame(gltf.scene);
+    v.frame(gltf.scene, keepView);
+    v.applyWireframe();
+    updateSubdivBadge(a, gltf.scene);
   } finally {
     hidePreviewLoading();
   }
   const actions = [
+    { label: '线框', primary: v.wireframe, title: '实体 / 线框切换（开关状态在切换资源、素模/贴图、刷新后保留）',
+      fn: (btn) => { btn.classList.toggle('primary', v.toggleWireframe()); } },
     { label: '重置视角', fn: () => v.current && v.frame(v.current) },
   ];
   if (a.type === 'Character') {
@@ -800,7 +821,12 @@ async function showMeshPreview(a, token, opts = {}) {
     }});
   }
   setPreviewActions(a, actions);
-  if (a.type === 'Character') syncPartsBtn(a);
+  if (a.type === 'Character') {
+    syncPartsBtn(a);
+    maybeAddQuickSubdiv(a, token);
+  } else if (a.type === 'Mesh') {
+    maybeAddQuickSubdiv(a, token);   // 单网格模型：交互区直接给细分
+  }
 }
 function buildBoneViz(v, scene) {
   const nodes = [];
@@ -809,7 +835,9 @@ function buildBoneViz(v, scene) {
   const mat = new THREE.MeshBasicMaterial({ color: 0xe8b34b });
   const geo = new THREE.SphereGeometry(0.012, 8, 8);
   for (const n of nodes) {
-    n.add(new THREE.Mesh(geo, mat));
+    const dot = new THREE.Mesh(geo, mat);
+    dot.userData.noWireframe = true;  // 线框模式下骨骼标记球保持实体，便于辨认
+    n.add(dot);
     if (n.parent && nodes.includes(n.parent)) pairs.push([n.parent, n]);
   }
   const lineGeo = new THREE.BufferGeometry();
@@ -846,6 +874,7 @@ async function showAnimPreview(a, token) {
       v.root.add(viz.lines);
       v.boneViz = viz;
       v.frame(gltf.scene);
+      v.applyWireframe();
     } finally {
       hidePreviewLoading();
     }
@@ -855,6 +884,8 @@ async function showAnimPreview(a, token) {
       action.play();
       setPreviewActions(a, [
         { label: '暂停/播放', fn: () => { action.paused = !action.paused; } },
+        { label: '线框', primary: v.wireframe, title: '实体 / 线框切换',
+          fn: (btn) => { btn.classList.toggle('primary', v.toggleWireframe()); } },
         { label: '重置视角', fn: () => v.current && v.frame(v.current) },
       ]);
     }
@@ -881,9 +912,11 @@ function destroyViewerCanvas() { if (viewer) { viewer.clear(); viewer.boneViz?.d
 function setPreviewActions(a, extra = []) {
   const box = $('previewActions');
   box.innerHTML = '';
-  for (const { label, fn } of extra) {
+  for (const { label, fn, primary, title } of extra) {
     const b = document.createElement('button');
-    b.className = 'btn small'; b.textContent = label;
+    b.className = 'btn small' + (primary ? ' primary' : '');
+    if (title) b.title = title;
+    b.textContent = label;
     b.onclick = () => fn(b);
     box.appendChild(b);
   }
@@ -904,6 +937,79 @@ function syncPartsBtn(a) {
     if (b.textContent.startsWith('当前部件')) b.classList.toggle('primary', open);
   });
 }
+// 单一模型（单网格 Mesh / 单部件或未拆分角色）：交互区直接给细分等级
+async function maybeAddQuickSubdiv(a, token) {
+  let map, key, hint;
+  if (a.type === 'Mesh') {
+    if (!state.meshSubdiv) state.meshSubdiv = new Map();
+    map = state.meshSubdiv;
+    key = 'a' + a.id;   // 单网格没有部件标识，用 "a<id>" 作为整体细分键（后端同名约定）
+    hint = '该资源是单一网格模型，可直接选择细分等级：预览与导出同时生效（预览为细分后的无贴图网格）';
+  } else {
+    let rec = state.charParts[a.id];
+    if (!rec) {
+      try {
+        const d = await (await api(`/api/character_parts/${a.id}`)).json();
+        if (token !== previewToken) return;
+        rec = state.charParts[a.id] = { parts: d.parts || [], excluded: new Set(), subdiv: new Map() };
+      } catch { return; }
+    }
+    if (token !== previewToken) return;
+    if (!rec.subdiv) rec.subdiv = new Map();
+    const parts = rec.parts || [];
+    if (!parts.length) {
+      map = rec.subdiv; key = 'a' + a.id;
+      hint = '该角色没有可拆分部件（整体模型），可直接选择细分等级：预览与导出同时生效（预览为细分后的无贴图网格）';
+    } else if (parts.length === 1) {
+      map = rec.subdiv; key = parts[0].id;
+      hint = `该模型只有一个部件（${parts[0].name}），可直接选择细分等级：预览与导出同时生效（预览为细分后的无贴图网格）`;
+    } else {
+      return;  // 多部件交给「当前部件」面板逐个设置
+    }
+  }
+  const box = $('previewActions');
+  if (box.querySelector('.quick-subdiv')) return;
+  const wrap = document.createElement('span');
+  wrap.className = 'quick-subdiv';
+  wrap.title = hint;
+  const lab = document.createElement('span');
+  lab.textContent = '细分';
+  const sel = document.createElement('select');
+  sel.className = 'parts-subdiv';
+  for (const [v, label] of [[0, '原始'], [1, '×4'], [2, '×16'], [3, '×64']]) {
+    const o = document.createElement('option');
+    o.value = v; o.textContent = label;
+    sel.appendChild(o);
+  }
+  const lv = map.get(key) || 0;
+  sel.value = String(lv);
+  sel.classList.toggle('lv', lv > 0);
+  sel.onchange = () => {
+    const v = Number(sel.value) || 0;
+    if (v) map.set(key, v); else map.delete(key);
+    sel.classList.toggle('lv', v > 0);
+    if (a.type === 'Character' && partsAid === a.id
+        && !$('partsPanel').classList.contains('hidden')) renderPartsList(a);
+    reloadForSubdiv(a);   // 细分后重新加载渲染，立即看到效果
+  };
+  wrap.append(lab, sel);
+  const exp = [...box.children].find(b => b.textContent === '导出此资源');
+  if (exp) box.insertBefore(wrap, exp); else box.appendChild(wrap);
+}
+function syncQuickSubdiv(a) {
+  const wrap = $('previewActions').querySelector('.quick-subdiv');
+  const rec = state.charParts[a.id];
+  if (!wrap || !rec?.subdiv) return;
+  const parts = rec.parts || [];
+  let key = null;
+  if (parts.length === 1) key = parts[0].id;
+  else if (!parts.length) key = 'a' + a.id;
+  if (!key) return;
+  const sel = wrap.querySelector('select');
+  const lv = rec.subdiv.get(key) || 0;
+  sel.value = String(lv);
+  sel.classList.toggle('lv', lv > 0);
+}
 async function togglePartsPanel(a, textured, btn) {
   const panel = $('partsPanel');
   if (partsAid === a.id && !panel.classList.contains('hidden')) {
@@ -919,7 +1025,7 @@ async function togglePartsPanel(a, textured, btn) {
     try {
       const d = await (await api(`/api/character_parts/${a.id}`)).json();
       if (partsAid !== a.id) return;
-      rec = state.charParts[a.id] = { parts: d.parts || [], excluded: new Set() };
+      rec = state.charParts[a.id] = { parts: d.parts || [], excluded: new Set(), subdiv: new Map() };
     } catch (e) {
       $('partsList').innerHTML = `<div class="parts-empty">加载失败：${esc(e.message)}</div>`;
       return;
@@ -931,6 +1037,7 @@ function renderPartsList(a) {
   const rec = state.charParts[a.id];
   const list = $('partsList');
   if (!rec) { list.innerHTML = ''; $('partsCount').textContent = '0'; return; }
+  if (!rec.subdiv) rec.subdiv = new Map();
   $('partsCount').textContent = rec.parts.length;
   list.innerHTML = '';
   if (!rec.parts.length) {
@@ -950,12 +1057,91 @@ function renderPartsList(a) {
     };
     const nm = document.createElement('span');
     nm.className = 'parts-name'; nm.textContent = p.name; nm.title = p.mesh || p.name;
+    // 部件级导出细分（仅 OBJ / 3MF）
+    const sub = document.createElement('select');
+    sub.className = 'parts-subdiv';
+    sub.title = '细分等级：预览与导出同时生效（×4 / ×16 / ×64）';
+    for (const [v, label] of [[0, '原始'], [1, '×4'], [2, '×16'], [3, '×64']]) {
+      const o = document.createElement('option');
+      o.value = v; o.textContent = label;
+      sub.appendChild(o);
+    }
+    const lv = rec.subdiv.get(p.id) || 0;
+    sub.value = String(lv);
+    sub.classList.toggle('lv', lv > 0);
+    sub.onclick = e => e.stopPropagation();
+    sub.onchange = () => {
+      const v = Number(sub.value) || 0;
+      if (v) rec.subdiv.set(p.id, v); else rec.subdiv.delete(p.id);
+      sub.classList.toggle('lv', v > 0);
+      syncQuickSubdiv(a);  // 单部件模型：面板与交互区的选择保持一致
+      schedulePartsPreview(a);  // 按该等级重新加载渲染
+    };
     const meta = document.createElement('span');
     meta.className = 'parts-meta';
     meta.textContent = `${Number(p.vertices).toLocaleString()} 顶点` + (p.bones ? ` · ${p.bones} 骨` : '');
-    row.append(cb, nm, meta);
+    row.append(cb, nm, sub, meta);
     list.appendChild(row);
   }
+}
+function sceneTriCount(root) {
+  let n = 0;
+  root.traverse(o => {
+    if (o.isMesh && o.geometry) {
+      const g = o.geometry;
+      n += (g.index ? g.index.count : (g.attributes.position?.count || 0)) / 3;
+    }
+  });
+  return Math.round(n);
+}
+function updateSubdivBadge(a, scene) {
+  // 预览区标注当前渲染的细分级别与实际面数，确认细分确实生效
+  const meta = $('previewMeta');
+  if (!meta) return;
+  meta.querySelector('.subdiv-sep')?.remove();
+  meta.querySelector('.subdiv-badge')?.remove();
+  const levels = Object.values(previewPartLevels(a));
+  if (!levels.length) return;
+  const uniq = [...new Set(levels)].sort((x, y) => x - y);
+  const lvText = uniq.length === 1 ? `×${4 ** uniq[0]}` : '按部件';
+  const badge = document.createElement('span');
+  badge.className = 'subdiv-badge';
+  badge.textContent = `细分 ${lvText} · ${sceneTriCount(scene).toLocaleString()} 面`;
+  const sep = document.createElement('span');
+  sep.className = 'subdiv-sep';
+  sep.textContent = ' · ';
+  meta.append(sep, badge);
+}
+function previewPartLevels(a) {
+  const out = {};
+  if (a.type === 'Character') {
+    const rec = state.charParts[a.id];
+    if (rec?.subdiv) for (const [k, lv] of rec.subdiv) if (lv > 0) out[k] = lv;
+  } else if (a.type === 'Mesh') {
+    const lv = state.meshSubdiv?.get('a' + a.id) || 0;
+    if (lv > 0) out['a' + a.id] = lv;
+  }
+  return out;
+}
+function reloadForSubdiv(a) {
+  // 改细分后重新加载并渲染，让细分效果立刻可见（保持当前视角）
+  if (state.current?.id !== a.id) return;
+  showMeshPreview(a, ++previewToken, { textured: curTextured, keepView: true });
+}
+function schedulePartsPreview(a) {
+  clearTimeout(partsPreviewTimer);
+  partsPreviewTimer = setTimeout(() => reloadForSubdiv(a), 320);
+}
+function collectPartLevels() {
+  // 汇总所有角色的部件细分设置 → { "cab:pid": 等级 }，随导出请求提交
+  const out = {};
+  for (const rec of Object.values(state.charParts)) {
+    if (!rec?.subdiv) continue;
+    for (const [pid, lv] of rec.subdiv) if (lv > 0) out[pid] = lv;
+  }
+  // 单网格模型用 "a<id>" 作为整体细分键（与后端约定一致）
+  for (const [k, lv] of state.meshSubdiv || []) if (lv > 0) out[k] = lv;
+  return out;
 }
 function schedulePartsApply(a) {
   clearTimeout(partsTimer);
@@ -1115,6 +1301,7 @@ async function loadClip(id, name) {
     v.clear();
     v.root.add(gltf.scene);
     v.frame(gltf.scene);
+    v.applyWireframe();
     anim.clipId = id; anim.clipName = name;
     $('animClipBtn').textContent = name + ' ▾';
     if (gltf.animations.length) {
@@ -1152,8 +1339,16 @@ async function exportCurrentFrame() {
   btn.disabled = true; const old = btn.textContent; btn.textContent = '导出中…';
   try {
     const fmt = $('animExportFmt').value || 'glb';
+    // 细分等级跟随「批量导出」面板设置（GLB 不受影响）
+    const subdiv = Number($('exportSubdiv').value) || 0;
+    const smooth = $('exportSmooth').checked;
+    const rec = state.charParts[anim.charId];
+    const pl = {};
+    if (rec?.subdiv) for (const [pid, lv] of rec.subdiv) if (lv > 0) pl[pid] = lv;
     const url = `/api/character_anim/${anim.charId}?clip=${anim.clipId}&pose=${t.toFixed(4)}` +
-      `&textured=${anim.textured ? 1 : 0}&format=${fmt}` + partsExcludeQuery(anim.charId);
+      `&textured=${anim.textured ? 1 : 0}&format=${fmt}&subdiv=${subdiv}&smooth=${smooth ? 1 : 0}` +
+      (Object.keys(pl).length ? `&part_levels=${encodeURIComponent(JSON.stringify(pl))}` : '') +
+      partsExcludeQuery(anim.charId);
     const buf = await (await api(url)).arrayBuffer();
     const mime = { glb: 'model/gltf-binary', obj: 'text/plain', '3mf': 'model/3mf' }[fmt] || 'application/octet-stream';
     const a = document.createElement('a');
@@ -1161,7 +1356,7 @@ async function exportCurrentFrame() {
     a.download = `${state.current?.name || 'character'}_${anim.clipName}_t${t.toFixed(2)}.${fmt}`;
     a.click();
     URL.revokeObjectURL(a.href);
-    toast(`已导出当前帧姿态（${fmt.toUpperCase()}）`);
+    toast(`已导出当前帧姿态（${fmt.toUpperCase()}${fmt !== 'glb' && subdiv ? ` · 细分 ${subdiv} 级` : ''}）`);
   } catch (e) { toast('导出失败：' + e.message, true); }
   btn.disabled = false; btn.textContent = old;
 }
@@ -1285,6 +1480,8 @@ $('btnExportStart').onclick = async () => {
   try {
     const d = await (await postJson('/api/export', {
       ids: state.exportIds, out_dir: $('exportDir').value.trim() || null, mesh_formats: formats,
+      subdiv: Number($('exportSubdiv').value) || 0, smooth: $('exportSmooth').checked,
+      part_levels: collectPartLevels(),
     })).json();
     $('btnExportStart').disabled = true;
     $('exportProgress').classList.remove('hidden');

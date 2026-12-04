@@ -27,7 +27,8 @@ from .detectors import detect, _is_unity_bundle, is_unity_data_name
 from .parsers.unity_parser import ScanJob
 from .exporters.gltf import mesh_to_glb, animation_to_glb, animation_info, humanoid_export
 from .exporters.character import character_to_glb, mesh_to_glb_textured, character_bone_crc, character_parts
-from .exporters.model3d import glb_to_3mf, glb_to_obj
+from .exporters.model3d import (glb_to_3mf, glb_to_obj, glb_world_meshes, meshes_to_glb,
+                                obj_text_to_mm, plan_subdiv, subdivide_meshes)
 from .paths import CACHE_DIR, EXPORT_DIR, FRONTEND_DIR
 from . import glossary
 from . import translate
@@ -340,6 +341,9 @@ class ExportReq(BaseModel):
     ids: list[int]
     out_dir: str | None = None
     mesh_formats: list[str] = ["glb", "obj"]
+    subdiv: int = 0       # 细分等级：0=原始，1/2/3 → 面数 ×4/×16/×64（仅 OBJ/3MF）
+    smooth: bool = True   # True=Loop 平滑细分；False=线性细分（保留棱角）
+    part_levels: dict[str, int] | None = None  # 角色部件级细分 {"cab:pid": 等级}，优先于 subdiv
 
 
 # ---------- 目录浏览（文件夹 / 文件选择） ----------
@@ -802,8 +806,36 @@ def _exclude_tag(ex: set) -> str:
     return "_x" + hashlib.md5(joined.encode()).hexdigest()[:8]
 
 
+_preview_subdiv_cache: dict = {}
+
+
+def _subdiv_preview_glb(aid: int, subdiv: int, smooth: bool, part_levels, build_base):
+    """有细分请求时，返回「细分后世界空间网格」打成的轻量 GLB，供前端重新渲染。
+
+    没有细分请求、或逐块等级全为 0（例如只选了其他模型的键）时返回 None，
+    调用方继续走原有的磁盘缓存管线。
+    """
+    pl = _parse_part_levels(part_levels) if isinstance(part_levels, str) else dict(part_levels or {})
+    if not subdiv and not pl:
+        return None
+    sig = (aid, int(subdiv or 0), bool(smooth), tuple(sorted(pl.items())))
+    hit = _preview_subdiv_cache.get(sig)
+    if hit is not None:
+        return hit
+    meshes = glb_world_meshes(build_base())
+    plan = plan_subdiv(meshes, subdiv, pl, f"a{aid}")
+    if not any(plan):
+        return None
+    out = meshes_to_glb(subdivide_meshes(meshes, subdiv, smooth, pl, f"a{aid}"))
+    if len(_preview_subdiv_cache) >= 6:
+        _preview_subdiv_cache.clear()
+    _preview_subdiv_cache[sig] = out
+    return out
+
+
 @app.get("/api/preview/{aid}")
-def api_preview(aid: int, refresh: bool = False, textured: bool = False, exclude: str = ""):
+def api_preview(aid: int, refresh: bool = False, textured: bool = False, exclude: str = "",
+                subdiv: int = 0, smooth: bool = True, part_levels: str = ""):
     if aid < 0 or aid >= len(_state["assets"]):
         raise HTTPException(404, "资源不存在，请先扫描")
     tname = _state["assets"][aid]["type"]
@@ -822,6 +854,10 @@ def api_preview(aid: int, refresh: bool = False, textured: bool = False, exclude
         return FileResponse(png, media_type="image/png")
 
     if tname == "Mesh":
+        base = _subdiv_preview_glb(aid, subdiv, smooth, part_levels,
+                                   lambda: mesh_to_glb(data))
+        if base:
+            return Response(base, media_type="model/gltf-binary")
         if textured:
             tex = CACHE_DIR / f"{aid}_{reader.path_id}_tex.glb"
             if refresh or not tex.exists():
@@ -837,11 +873,18 @@ def api_preview(aid: int, refresh: bool = False, textured: bool = False, exclude
 
     if tname == "Character":
         ex = _parse_exclude(exclude)
+
+        def build_char() -> bytes:
+            env = _load_env_deps(meta["file_path"]) if textured else _load_env(meta["file_path"])
+            return character_to_glb(env, reader, textured=textured, exclude=ex)
+
+        base = _subdiv_preview_glb(aid, subdiv, smooth, part_levels, build_char)
+        if base:
+            return Response(base, media_type="model/gltf-binary")
         suffix = "_tex.glb" if textured else "_plain.glb"
         glb = CACHE_DIR / f"{aid}_{reader.path_id}{_exclude_tag(ex)}{suffix}"
         if refresh or not glb.exists():
-            env = _load_env_deps(meta["file_path"]) if textured else _load_env(meta["file_path"])
-            glb.write_bytes(character_to_glb(env, reader, textured=textured, exclude=ex))
+            glb.write_bytes(build_char())
         return FileResponse(glb, media_type="model/gltf-binary")
 
     if tname == "AnimationClip":
@@ -1097,18 +1140,39 @@ def api_character_bind(aid: int, req: BindReq):
     return {"binds": _resolve_clips(entries)}
 
 
-def _model_response(glb: bytes, fmt: str):
+def _model_response(glb: bytes, fmt: str, subdiv: int = 0, smooth: bool = True,
+                    part_levels: dict | None = None):
     if fmt == "obj":
-        return Response(glb_to_obj(glb), media_type="text/plain; charset=utf-8")
+        return Response(glb_to_obj(glb, subdiv, smooth, part_levels),
+                        media_type="text/plain; charset=utf-8")
     if fmt == "3mf":
-        return Response(glb_to_3mf(glb), media_type="model/3mf")
+        return Response(glb_to_3mf(glb, subdiv, smooth, part_levels), media_type="model/3mf")
     return Response(glb, media_type="model/gltf-binary")
+
+
+def _parse_part_levels(s: str) -> dict:
+    """前端传的 {"cab:pid": 等级} JSON → dict；非法内容忽略。"""
+    if not s:
+        return {}
+    try:
+        d = json.loads(s)
+    except Exception:
+        return {}
+    out = {}
+    if isinstance(d, dict):
+        for k, v in d.items():
+            try:
+                out[str(k)] = max(0, min(3, int(v)))
+            except (TypeError, ValueError):
+                continue
+    return out
 
 
 @app.get("/api/character_anim/{aid}")
 def api_character_anim(aid: int, clip: int, textured: bool = False,
                        pose: float | None = None, refresh: bool = False, exclude: str = "",
-                       format: str = "glb"):
+                       format: str = "glb", subdiv: int = 0, smooth: bool = True,
+                       part_levels: str = ""):
     meta, reader = _get_reader(aid, deps=textured)
     if meta["type"] != "Character":
         raise HTTPException(400, "非角色资源")
@@ -1125,14 +1189,19 @@ def api_character_anim(aid: int, clip: int, textured: bool = False,
         if pose is not None:
             glb = character_to_glb(env, reader, textured=textured,
                                    clip=clip_data, pose_time=pose, exclude=ex)
-            return _model_response(glb, format)
+            return _model_response(glb, format, subdiv, smooth, _parse_part_levels(part_levels))
+        pl = _parse_part_levels(part_levels)
+        if pl and format != "glb":
+            # 磁盘缓存里的 GLB 可能是不带部件标识的旧版本 → 按部件细分时现组一遍
+            glb = character_to_glb(env, reader, textured=textured, clip=clip_data, exclude=ex)
+            return _model_response(glb, format, subdiv, smooth, pl)
         suffix = "_tex" if textured else "_plain"
         cache = CACHE_DIR / f"{aid}_{reader.path_id}_anim{clip}{_exclude_tag(ex)}{suffix}.glb"
         if refresh or not cache.exists():
             cache.write_bytes(character_to_glb(env, reader, textured=textured, clip=clip_data, exclude=ex))
         if format == "glb":
             return FileResponse(cache, media_type="model/gltf-binary")
-        return _model_response(cache.read_bytes(), format)
+        return _model_response(cache.read_bytes(), format, subdiv, smooth, pl)
     except ValueError as e:
         raise HTTPException(404, str(e))
 
@@ -1874,10 +1943,15 @@ def api_translate(req: TranslateReq):
 # ---------- 导出 ----------
 
 class ExportJob:
-    def __init__(self, ids: list[int], out_dir: Path, mesh_formats: list[str]):
+    def __init__(self, ids: list[int], out_dir: Path, mesh_formats: list[str],
+                 subdiv: int = 0, smooth: bool = True, part_levels: dict | None = None):
         self.ids = ids
         self.out_dir = out_dir
         self.mesh_formats = mesh_formats
+        self.subdiv = max(0, min(3, int(subdiv or 0)))
+        self.smooth = bool(smooth)
+        self.part_levels = {str(k): max(0, min(3, int(v)))
+                            for k, v in (part_levels or {}).items()}
         self.state = "running"
         self.done = 0
         self.current = ""
@@ -1922,15 +1996,29 @@ class ExportJob:
                     elif tname == "Mesh":
                         need_glb = "glb" in self.mesh_formats
                         need_3mf = "3mf" in self.mesh_formats
-                        glb = mesh_to_glb(data) if (need_glb or need_3mf) else None
+                        need_obj = "obj" in self.mesh_formats
+                        # 单网格模型没有部件标识：用 "a<id>" 作为整体细分的键
+                        mesh_key = f"a{aid}"
+                        lvl = self.part_levels.get(mesh_key, self.subdiv)
+                        # 细分 / 3MF 都需要世界空间网格，统一走 GLB 管线
+                        glb = mesh_to_glb(data) if (need_glb or need_3mf or (need_obj and lvl)) else None
                         if need_glb:
                             self._write(tname, name, ".glb", glb)
-                        if "obj" in self.mesh_formats:
-                            obj = data.export()
-                            if obj:
-                                self._write(tname, name, ".obj", obj)
+                        if need_obj:
+                            if lvl:
+                                self._write(tname, name, ".obj",
+                                            glb_to_obj(glb, self.subdiv, self.smooth,
+                                                       self.part_levels, mesh_key))
+                            else:
+                                obj = data.export()
+                                if obj:
+                                    # UnityPy 直出 OBJ 为 Unity 单位（米）→ 统一按毫米写入并声明
+                                    text = obj if isinstance(obj, str) else bytes(obj).decode("utf-8", "replace")
+                                    self._write(tname, name, ".obj", obj_text_to_mm(text))
                         if need_3mf:
-                            self._write(tname, name, ".3mf", glb_to_3mf(glb))
+                            self._write(tname, name, ".3mf",
+                                        glb_to_3mf(glb, self.subdiv, self.smooth,
+                                                   self.part_levels, mesh_key))
                     elif tname == "Character":
                         fmts = self.mesh_formats
                         if any(f in fmts for f in ("glb", "obj", "3mf")):
@@ -1940,9 +2028,13 @@ class ExportJob:
                             if "glb" in fmts:
                                 self._write(tname, name, ".glb", glb)
                             if "obj" in fmts:
-                                self._write(tname, name, ".obj", glb_to_obj(glb))
+                                self._write(tname, name, ".obj",
+                                            glb_to_obj(glb, self.subdiv, self.smooth,
+                                                       self.part_levels, f"a{aid}"))
                             if "3mf" in fmts:
-                                self._write(tname, name, ".3mf", glb_to_3mf(glb))
+                                self._write(tname, name, ".3mf",
+                                            glb_to_3mf(glb, self.subdiv, self.smooth,
+                                                       self.part_levels, f"a{aid}"))
                     elif tname == "AnimationClip":
                         glb = animation_to_glb(data)
                         if glb:
@@ -1992,7 +2084,8 @@ def api_export(req: ExportReq):
     if _state["detect"] and _state["detect"].get("root"):
         game = Path(_state["detect"]["root"]).name
     out = Path(req.out_dir) if req.out_dir else DEFAULT_EXPORT_DIR / _safe_name(game)
-    _state["export"] = ExportJob(req.ids, out, req.mesh_formats)
+    _state["export"] = ExportJob(req.ids, out, req.mesh_formats, req.subdiv, req.smooth,
+                                 req.part_levels)
     return {"started": True, "out_dir": str(out)}
 
 

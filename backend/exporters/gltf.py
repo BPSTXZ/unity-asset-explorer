@@ -15,6 +15,11 @@ def _pad4(data: bytes, fill: bytes = b"\x00") -> bytes:
 
 
 def build_glb(gltf: dict, bin_chunk: bytes) -> bytes:
+    # glTF 规范线性单位固定为米：显式标注，避免与 OBJ / 3MF 的毫米数值混淆
+    gltf.setdefault("asset", {})["extras"] = {
+        "unit": "meter",
+        "note": "glTF 规范线性单位：米（Unity 1 单位 = 1 米）；导出尺寸以毫米为准时按 ×1000 换算",
+    }
     json_bytes = _pad4(json.dumps(gltf, separators=(",", ":")).encode(), b" ")
     bin_chunk = _pad4(bin_chunk)
     total = 12 + 8 + len(json_bytes) + (8 + len(bin_chunk) if bin_chunk else 0)
