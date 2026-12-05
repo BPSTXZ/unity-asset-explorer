@@ -254,23 +254,77 @@ def _mesh_primitives(bb, h, material_of_sub):
     return primitives
 
 
-class MaterialBuilder:
-    """材质/贴图 → glTF（含 UDIM 平移与透明模式），角色组装与单网格贴图共用。"""
+def _obj_key(reader) -> str:
+    cab, pid = _key(reader)
+    return f"{cab}:{pid}"
 
-    def __init__(self, bb, gltf):
+
+def _find_reader(env, key: str):
+    """按 "cab:path_id" 在环境里定位贴图对象（材质替换用）。"""
+    if not env or not key:
+        return None
+    cab, _, pid = str(key).rpartition(":")
+    try:
+        pid = int(pid)
+    except ValueError:
+        return None
+    for r in env.objects:
+        if getattr(r, "path_id", None) != pid:
+            continue
+        if getattr(getattr(r, "assets_file", None), "name", "") != cab:
+            continue
+        try:
+            if r.type.name in ("Texture2D", "Sprite"):
+                return r
+        except Exception:
+            continue
+    return None
+
+
+def _base_tex_reader(md):
+    """材质的底色贴图（BaseColor / MainTex）读取器。"""
+    texs = dict(_texenvs(md))
+    for key in _BASE_COLOR_KEYS:
+        val = texs.get(key)
+        if val is None:
+            continue
+        tex = getattr(val, "m_Texture", None)
+        if not tex or not tex.m_PathID:
+            continue
+        try:
+            return tex.deref()
+        except Exception:
+            return None
+    return None
+
+
+class MaterialBuilder:
+    """材质/贴图 → glTF（含 UDIM 平移与透明模式），角色组装与单网格贴图共用。
+
+    hide: 不贴图的材质 id 集合（"cab:path_id"，前端取消勾选）
+    swap: {材质 id: 贴图 id}，把材质的底色贴图换成指定贴图（前端「替换」）
+    """
+
+    def __init__(self, bb, gltf, env=None, hide=None, swap=None):
         self.bb = bb
         self.gltf = gltf
+        self.env = env
+        self.hide = {str(x) for x in (hide or ())}
+        self.swap = {str(k): v for k, v in (swap or {}).items()}  # 材质 id -> 贴图 reader 或 "cab:pid"
         self.tex_cache: dict = {}
         self.mat_cache: dict = {}
 
-    def add_texture(self, tex_pptr):
-        if not tex_pptr or not tex_pptr.m_PathID:
+    def add_texture(self, tex_reader):
+        if not tex_reader:
             return None
-        pid = tex_pptr.m_PathID
-        if pid in self.tex_cache:
-            return self.tex_cache[pid]
         try:
-            tex = tex_pptr.read()
+            tk = _obj_key(tex_reader)
+        except Exception:
+            return None
+        if tk in self.tex_cache:
+            return self.tex_cache[tk]
+        try:
+            tex = tex_reader.read()
             img = tex.image
             buf = io.BytesIO()
             img.save(buf, format="PNG")
@@ -278,46 +332,62 @@ class MaterialBuilder:
             self.gltf["images"].append({"bufferView": view, "mimeType": "image/png",
                                         "name": tex.m_Name})
             self.gltf["textures"].append({"sampler": 0, "source": len(self.gltf["images"]) - 1})
-            self.tex_cache[pid] = len(self.gltf["textures"]) - 1
-            return self.tex_cache[pid]
+            self.tex_cache[tk] = len(self.gltf["textures"]) - 1
+            return self.tex_cache[tk]
         except Exception:
             return None
 
     def add_material(self, mat_pptr):
         if not mat_pptr or not mat_pptr.m_PathID:
             return None
-        pid = mat_pptr.m_PathID
-        if pid in self.mat_cache:
-            return self.mat_cache[pid]
         try:
-            md = mat_pptr.read()
+            mr = mat_pptr.deref()
         except Exception:
             return None
-        pbr = {"baseColorFactor": [1, 1, 1, 1], "metallicFactor": 0.0, "roughnessFactor": 0.8}
+        try:
+            mkey = _obj_key(mr)
+        except Exception:
+            return None
+        if mkey in self.mat_cache:
+            return self.mat_cache[mkey]
+        try:
+            md = mr.read()
+        except Exception:
+            return None
+        hidden = mkey in self.hide
+        pbr = {"baseColorFactor": [1, 1, 1, 1] if not hidden else [0.75, 0.78, 0.82, 1],
+               "metallicFactor": 0.0, "roughnessFactor": 0.8}
         mat = {"name": md.m_Name, "pbrMetallicRoughness": pbr, "doubleSided": True}
-        texs = dict(_texenvs(md))
-        for key in _BASE_COLOR_KEYS:
-            val = texs.get(key)
-            if val is None:
-                continue
-            ti = self.add_texture(val.m_Texture)
-            if ti is None:
-                continue
-            info = {"index": ti}
-            try:
-                tname = val.m_Texture.read().m_Name
-                m = _TILE_RE.search(tname or "")
-                if m and m.group(1) != "1001":
-                    # UDIM：子网格 UV 处于全局 tile 坐标，平移回 0-1
-                    info["extensions"] = {"KHR_texture_transform":
-                                          {"offset": [1001 - int(m.group(1)), 0]}}
-                    self.gltf.setdefault("extensionsUsed", [])
-                    if "KHR_texture_transform" not in self.gltf["extensionsUsed"]:
-                        self.gltf["extensionsUsed"].append("KHR_texture_transform")
-            except Exception:
-                pass
-            pbr["baseColorTexture"] = info
-            break
+        tex_reader = None
+        if not hidden:
+            if mkey in self.swap:
+                v = self.swap[mkey]
+                # 可直接传贴图 reader（跨文件的贴图也能用），也可传 "cab:pid"
+                tex_reader = v if hasattr(v, "read") else _find_reader(self.env, v)
+            if tex_reader is None:
+                tex_reader = _base_tex_reader(md)
+        if tex_reader is not None:
+            ti = self.add_texture(tex_reader)
+            if ti is not None:
+                info = {"index": ti}
+                try:
+                    tname = tex_reader.read().m_Name
+                    m = _TILE_RE.search(tname or "")
+                    if m and m.group(1) != "1001":
+                        # UDIM：子网格 UV 处于全局 tile 坐标，平移回 0-1
+                        info["extensions"] = {"KHR_texture_transform":
+                                              {"offset": [1001 - int(m.group(1)), 0]}}
+                        self.gltf.setdefault("extensionsUsed", [])
+                        if "KHR_texture_transform" not in self.gltf["extensionsUsed"]:
+                            self.gltf["extensionsUsed"].append("KHR_texture_transform")
+                except Exception:
+                    pass
+                pbr["baseColorTexture"] = info
+        # 被替换 / 被隐藏的材质额外标记，便于前端辨识（glTF 允许自定义 extras）
+        if mkey in self.swap:
+            mat.setdefault("extras", {})["swapped"] = True
+        if hidden:
+            mat.setdefault("extras", {})["plain"] = True
         kw = getattr(md, "m_ShaderKeywords", "") or ""
         if isinstance(kw, (list, tuple)):
             kw = " ".join(kw)
@@ -327,8 +397,8 @@ class MaterialBuilder:
         elif "_ALPHABLEND_ON" in kw:
             mat["alphaMode"] = "BLEND"
         self.gltf["materials"].append(mat)
-        self.mat_cache[pid] = len(self.gltf["materials"]) - 1
-        return self.mat_cache[pid]
+        self.mat_cache[mkey] = len(self.gltf["materials"]) - 1
+        return self.mat_cache[mkey]
 
 
 def _apply_clip(gltf, nodes, pathmap, bb, clip, pose_time):
@@ -392,7 +462,8 @@ def _apply_clip(gltf, nodes, pathmap, bb, clip, pose_time):
 
 def character_to_glb(env, root_reader, textured: bool = True,
                      clip=None, pose_time: float | None = None,
-                     exclude: set | None = None) -> bytes:
+                     exclude: set | None = None,
+                     mat_hide=None, mat_swap=None) -> bytes:
     nodes, node_index, pathmap = _collect_nodes(root_reader)
     root_key = _key(root_reader)
     exclude = exclude or set()
@@ -407,7 +478,7 @@ def character_to_glb(env, root_reader, textured: bool = True,
         "buffers": [{"byteLength": 0}],
         "bufferViews": bb.views, "accessors": bb.accessors,
     }
-    mb = MaterialBuilder(bb, gltf)
+    mb = MaterialBuilder(bb, gltf, env, mat_hide, mat_swap)
     plain_idx = None
     if not textured:
         gltf["materials"].append({"name": "plain", "doubleSided": True,
@@ -573,7 +644,66 @@ def _mesh_materials(env, mesh_reader) -> list:
     return []
 
 
-def mesh_to_glb_textured(env, mesh_reader) -> bytes:
+def _material_entry(env, mat_pptr) -> dict | None:
+    """材质摘要：id / 名称 / 底色贴图 id+名称（供前端材质面板）。"""
+    try:
+        mr = mat_pptr.deref()
+        md = mr.read()
+    except Exception:
+        return None
+    try:
+        mid = _obj_key(mr)
+    except Exception:
+        return None
+    ent = {"id": mid, "name": md.m_Name or f"material_{mr.path_id}", "parts": [],
+           "texture": None}
+    tex = _base_tex_reader(md)
+    if tex is not None:
+        try:
+            ent["texture"] = {"id": _obj_key(tex), "name": tex.read().m_Name or ""}
+        except Exception:
+            pass
+    return ent
+
+
+def character_materials(env, root_reader) -> list[dict]:
+    """角色用到的材质列表（去重），带使用该材质的部件名。"""
+    root_key = _key(root_reader)
+    cache: dict = {}
+    out: dict[str, dict] = {}
+    for reader in env.objects:
+        if reader.type.name != "SkinnedMeshRenderer":
+            continue
+        try:
+            d = reader.read()
+            go = d.m_GameObject.read()
+            tr = _go_transform(go)
+            if not tr or _key(_root_reader(tr, cache)) != root_key:
+                continue
+            pname = go.m_Name or ""
+        except Exception:
+            continue
+        for mp in getattr(d, "m_Materials", []):
+            ent = _material_entry(env, mp)
+            if not ent:
+                continue
+            cur = out.setdefault(ent["id"], ent)
+            if pname and pname not in cur["parts"]:
+                cur["parts"].append(pname)
+    return list(out.values())
+
+
+def mesh_materials(env, mesh_reader) -> list[dict]:
+    """单网格模型的材质列表。"""
+    out: dict[str, dict] = {}
+    for mp in _mesh_materials(env, mesh_reader):
+        ent = _material_entry(env, mp)
+        if ent:
+            out.setdefault(ent["id"], ent)
+    return list(out.values())
+
+
+def mesh_to_glb_textured(env, mesh_reader, mat_hide=None, mat_swap=None) -> bytes:
     """单网格按需贴图：解析关联材质生成带贴图 GLB（静态，不含蒙皮）。"""
     mesh = mesh_reader.read()
     h = MeshHandler(mesh)
@@ -594,7 +724,7 @@ def mesh_to_glb_textured(env, mesh_reader) -> bytes:
         "buffers": [{"byteLength": 0}],
         "bufferViews": bb.views, "accessors": bb.accessors,
     }
-    mb = MaterialBuilder(bb, gltf)
+    mb = MaterialBuilder(bb, gltf, env, mat_hide, mat_swap)
     mats = [mb.add_material(m) for m in mat_pptrs]
     if not any(m is not None for m in mats):
         raise ValueError("关联材质无可读取贴图")

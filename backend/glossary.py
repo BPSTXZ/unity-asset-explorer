@@ -695,6 +695,162 @@ PRIORITY_CONCEPTS = [
 ]
 
 
+# ---------------- 资源名中文释义（角色部件 / 材质 / 贴图） ----------------
+# 部件、材质、贴图的名字常是英文、拼音或缩写混写（qunzi / Skirt / NSH_Hair_White /
+# Body_XW_Eyelashes_BaseMap）。这里按命名习惯拆词、去噪声词后逐词查表；
+# 表里没有的英文词退到 ENDICT，仍未命中的交给上层用已有在线翻译兜底（backend/translate.py）。
+
+NAME_TERMS = {
+    # 身体
+    "body": "身体", "head": "头部", "hair": "头发", "hairdec": "发饰", "face": "脸",
+    "eyelash": "睫毛", "eyelashes": "睫毛", "eyebrow": "眉毛", "eyes": "眼睛", "eye": "眼睛",
+    "mouth": "嘴", "lip": "嘴唇", "lips": "嘴唇", "teeth": "牙齿", "tooth": "牙齿", "tongue": "舌头",
+    "ear": "耳朵", "ears": "耳朵", "nose": "鼻子", "neck": "颈部", "shoulder": "肩膀",
+    "chest": "胸部", "breast": "胸部", "breasts": "胸部", "belly": "腹部", "waist": "腰",
+    "butt": "臀部", "buttocks": "臀部", "hip": "胯部", "thigh": "大腿", "leg": "腿", "legs": "腿",
+    "knee": "膝盖", "calf": "小腿", "foot": "脚", "feet": "脚", "toe": "脚趾",
+    "arm": "手臂", "arms": "手臂", "hand": "手", "hands": "手", "finger": "手指", "fingers": "手指",
+    "nail": "指甲", "skin": "皮肤", "torso": "躯干", "back": "背部", "spine": "脊柱",
+    "pelvis": "骨盆", "vagina": "私处", "nipple": "乳尖", "areola": "乳晕", "pubic": "阴部",
+    "anus": "后庭", "muscle": "肌肉", "bone": "骨骼", "skeleton": "骨架", "joint": "关节",
+    # 服装 / 饰品
+    "cloth": "布料", "skirt": "裙子", "dress": "连衣裙", "shirt": "衬衫", "top": "上衣",
+    "coat": "外套", "jacket": "外套", "pants": "裤子", "trouser": "长裤", "trousers": "长裤",
+    "shorts": "短裤", "sock": "袜子", "socks": "袜子", "stocking": "丝袜", "stockings": "丝袜",
+    "shoe": "鞋", "shoes": "鞋", "boot": "靴子", "boots": "靴子", "glove": "手套", "gloves": "手套",
+    "hat": "帽子", "cap": "帽子", "hairpin": "发夹", "ribbon": "丝带", "bow": "蝴蝶结",
+    "belt": "腰带", "bra": "胸罩", "underwear": "内衣", "panties": "内裤", "lingerie": "内衣",
+    "swimsuit": "泳装", "uniform": "制服", "cape": "披风", "scarf": "围巾", "veil": "面纱",
+    "earring": "耳环", "earrings": "耳环", "necklace": "项链", "bracelet": "手链", "ring": "戒指",
+    "accessory": "饰品", "accessories": "饰品", "ornament": "装饰", "ornaments": "装饰",
+    "jewelry": "首饰", "glasses": "眼镜", "mask": "面罩", "wing": "翅膀", "wings": "翅膀",
+    "tail": "尾巴", "horn": "角", "weapon": "武器", "sword": "剑",
+    # 材质 / 贴图
+    "base": "底色", "basemap": "底色贴图", "basecolor": "底色", "albedo": "底色", "diffuse": "漫反射",
+    "map": "贴图", "texture": "贴图", "tex": "贴图", "normal": "法线", "specular": "高光",
+    "gloss": "光泽", "roughness": "粗糙度", "metallic": "金属度", "metal": "金属",
+    "emission": "自发光", "emissive": "自发光", "alpha": "透明", "opacity": "不透明度",
+    "height": "高度", "bump": "凹凸", "occlusion": "环境光遮蔽",
+    "leather": "皮革", "silk": "丝绸", "lace": "蕾丝", "latex": "乳胶", "fabric": "织物",
+    "fur": "毛皮", "velvet": "天鹅绒", "denim": "牛仔", "cotton": "棉",
+    # 颜色
+    "white": "白色", "black": "黑色", "red": "红色", "blue": "蓝色", "green": "绿色",
+    "yellow": "黄色", "pink": "粉色", "purple": "紫色", "gold": "金色", "silver": "银色",
+    "gray": "灰色", "grey": "灰色", "brown": "棕色", "orange": "橙色",
+    # 版本 / 修饰
+    "simple": "简版", "basic": "基础", "default": "默认", "old": "旧",
+    "long": "长", "short": "短", "big": "大", "small": "小", "thin": "薄", "thick": "厚",
+    "wet": "湿身", "nude": "裸", "sexy": "性感", "dec": "装饰", "deco": "装饰",
+}
+
+# 拼音（多为小写无音调）：qunzi / shenti / shipin 这类名字按中文表意
+NAME_PINYIN = {
+    "qunzi": "裙子", "shenti": "身体", "shipin": "饰品", "toufa": "头发", "jiemao": "睫毛",
+    "meimao": "眉毛", "yanjing": "眼睛", "bizi": "鼻子", "zuiba": "嘴巴", "erduo": "耳朵",
+    "lian": "脸", "lianbu": "脸部", "tou": "头", "naodai": "脑袋", "jingbu": "颈部",
+    "jianbang": "肩膀", "xiongbu": "胸部", "xiong": "胸", "yao": "腰", "fubu": "腹部",
+    "pigu": "屁股", "piigu": "屁股", "tunbu": "臀部", "datui": "大腿", "xiaotui": "小腿",
+    "tui": "腿", "jiao": "脚", "jiaozhi": "脚趾", "shou": "手", "shouzhi": "手指",
+    "gebo": "胳膊", "shoubi": "手臂", "zhijia": "指甲",
+    "yifu": "衣服", "shangyi": "上衣", "kuzi": "裤子", "duanku": "短裤", "qun": "裙", "banqun": "半身裙",
+    "duanqun": "短裙", "changqun": "长裙", "diaodai": "吊带", "beixin": "背心", "yaobu": "腰部",
+    "xiongzhao": "胸罩",
+    "lianyiqun": "连衣裙", "waitao": "外套", "chenshan": "衬衫", "maoyi": "毛衣",
+    "neiyi": "内衣", "neiku": "内裤", "wazi": "袜子", "sipa": "丝袜", "siwa": "丝袜",
+    "xiezi": "鞋子", "gaogenxie": "高跟鞋", "tuoxie": "拖鞋", "changxue": "长靴",
+    "maozi": "帽子", "shoutao": "手套", "weijin": "围巾", "yaodai": "腰带",
+    "shoushi": "首饰", "xianglian": "项链", "erhuan": "耳环", "jiezhi": "戒指",
+    "peishi": "配饰", "zhuangshi": "装饰", "taozhuang": "套装",
+    "wudao": "舞蹈", "shencai": "身材", "biaoqing": "表情", "hudun": "护盾",
+    "kouqiang": "口腔", "yachi": "牙齿", "shetou": "舌头", "xie": "鞋", "dandu": "吊带",
+    "shuiche": "水车", "yundong": "运动", "zhuangbei": "装备", "wupin": "物品",
+}
+
+NAME_NOISE = {
+    "nw", "xw", "n", "x", "w", "s", "l", "m", "v", "sp", "sps", "nsp", "hdrp", "urp",
+    "lod", "lod0", "lod1", "lod2", "lod3", "mesh", "mat", "material", "materials", "obj",
+    "object", "asset", "prefab", "var", "variant", "copy", "share", "shared", "col",
+    "collision", "physics", "render", "renderer", "skinned", "static", "dynamic",
+    "nsh", "npc", "std", "hq", "lq", "hd", "sd", "tmp", "temp", "test",
+    "new", "new2", "new3", "v2", "v3", "diao", "yc", "mm", "kk",
+}
+
+# 拆开后会变味的复合词：拆词前先把它们并回一个词元
+_NAME_PAIRS = {("hair", "dec"): "hairdec", ("hair", "deco"): "hairdec",
+               ("base", "map"): "basemap", ("base", "color"): "basecolor",
+               ("mask", "map"): "maskmap", ("normal", "map"): "normalmap"}
+
+_COLOR_TERMS = {"白色", "黑色", "红色", "蓝色", "绿色", "黄色", "粉色", "紫色",
+                "金色", "银色", "灰色", "棕色", "橙色"}
+
+
+def _name_tokens(name: str) -> list:
+    """资源名 → 待释义词元：去 CAB id / 扩展名 / 数字后缀 / 噪声词。"""
+    n = (name or "").strip()
+    n = re.sub(r"^CAB-[0-9a-fA-F]+:", "", n)
+    n = re.sub(r"\.(png|jpg|jpeg|tga|psd|mat|asset|prefab|mesh|anim|json|dat)$", "", n, flags=re.I)
+    n = re.sub(r"\.\d+$", "", n)          # UDIM / 重名后缀 .1001
+    out = []
+    toks = _words(n)
+    i = 0
+    while i < len(toks):   # 把 Hair+Dec 这类复合词并回来，避免逐词直译走味
+        pair = _NAME_PAIRS.get((toks[i], toks[i + 1])) if i + 1 < len(toks) else None
+        if pair:
+            toks[i:i + 2] = [pair]
+        i += 1
+    for t in toks:
+        t = re.sub(r"\d+$", "", t)        # New2 / LOD0
+        t = re.sub(r"^\d+", "", t)
+        if not t or t in NAME_NOISE:
+            continue
+        out.append(t)
+    return out
+
+
+def _term_zh(w: str) -> str:
+    """单个词元 → 中文；未命中返回空串（英文单词用 ENDICT 兜底）。"""
+    zh = NAME_TERMS.get(w) or NAME_PINYIN.get(w)
+    if zh:
+        return zh
+    for table in (TECH_WORDS, KEYWORDS, ENDICT):
+        zh = _lookup(w, table)
+        if zh:
+            return zh
+    return ""
+
+
+def explain_asset(name: str) -> dict:
+    """资源名（部件 / 材质 / 贴图）→ 中文释义：{name, zh, exact}。
+
+    逐词查表后拼成短语（颜色词前置，如 Hair_White → 白色头发）；
+    拼音名（qunzi）和英文名（Skirt）都能识别，缩略词 / 项目私有词会被跳过。
+    """
+    raw = (name or "").strip()
+    if not raw:
+        return {"name": "", "zh": "", "exact": False}
+    if re.search(r"[\u4e00-\u9fff]", raw):
+        return {"name": raw, "zh": raw, "exact": True}
+    colors, parts = [], []
+    for t in _name_tokens(raw):
+        zh = _term_zh(t)
+        if not zh:
+            continue
+        if zh in _COLOR_TERMS:
+            if zh not in colors:
+                colors.append(zh)
+        elif zh not in parts:
+            parts.append(zh)
+    zh = "".join(colors + parts)
+    # 词序 / 冗余修正：贴图+底色 → 底色贴图；「头发发饰」只留发饰；裸法线补全为法线贴图
+    zh = zh.replace("贴图底色", "底色贴图").replace("头发发饰", "发饰")
+    for suf, full in (("法线", "法线贴图"), ("遮罩", "遮罩贴图"), ("高光", "高光贴图")):
+        if zh.endswith(suf):
+            zh += "贴图"
+    if len(zh) > 24:
+        zh = zh[:24]
+    return {"name": raw, "zh": zh, "exact": bool(zh)}
+
+
 def priority_concept(path: str, ftype: str = "") -> str | None:
     """返回重点关注概念中文名；非重点返回 None。"""
     leaf = _leaf(path)

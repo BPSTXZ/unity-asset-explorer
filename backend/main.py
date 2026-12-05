@@ -26,9 +26,11 @@ from pydantic import BaseModel
 from .detectors import detect, _is_unity_bundle, is_unity_data_name
 from .parsers.unity_parser import ScanJob
 from .exporters.gltf import mesh_to_glb, animation_to_glb, animation_info, humanoid_export
-from .exporters.character import character_to_glb, mesh_to_glb_textured, character_bone_crc, character_parts
+from .exporters.character import (character_to_glb, mesh_to_glb_textured, character_bone_crc,
+                                  character_parts, character_materials, mesh_materials)
 from .exporters.model3d import (glb_to_3mf, glb_to_obj, glb_world_meshes, meshes_to_glb,
                                 obj_text_to_mm, plan_subdiv, subdivide_meshes)
+from .exporters.glb_merge import merge_glb
 from .paths import CACHE_DIR, EXPORT_DIR, FRONTEND_DIR
 from . import glossary
 from . import translate
@@ -344,6 +346,8 @@ class ExportReq(BaseModel):
     subdiv: int = 0       # 细分等级：0=原始，1/2/3 → 面数 ×4/×16/×64（仅 OBJ/3MF）
     smooth: bool = True   # True=Loop 平滑细分；False=线性细分（保留棱角）
     part_levels: dict[str, int] | None = None  # 角色部件级细分 {"cab:pid": 等级}，优先于 subdiv
+    # 预览里的可见性/材质改动，按资源 id 传：{"<aid>": {"exclude": [...部件id], "hide": [...材质id], "swap": {材质id: {id, name}}}}
+    edits: dict[str, dict] | None = None
 
 
 # ---------- 目录浏览（文件夹 / 文件选择） ----------
@@ -806,10 +810,74 @@ def _exclude_tag(ex: set) -> str:
     return "_x" + hashlib.md5(joined.encode()).hexdigest()[:8]
 
 
+def _parse_mat_hide(s: str) -> set:
+    """前端传来的「不贴图材质」列表：JSON 数组或逗号分隔的 "cab:pid"。"""
+    s = (s or "").strip()
+    if not s:
+        return set()
+    if s.startswith("["):
+        try:
+            return {str(x) for x in json.loads(s)}
+        except ValueError:
+            return set()
+    return {t.strip() for t in s.split(",") if t.strip()}
+
+
+def _parse_mat_swap(s: str) -> dict:
+    """前端传来的贴图替换表：JSON 对象 {"材质id": "贴图id"}。"""
+    s = (s or "").strip()
+    if not s.startswith("{"):
+        return {}
+    try:
+        d = json.loads(s)
+    except ValueError:
+        return {}
+    out = {}
+    for k, v in d.items():
+        if not v:
+            continue
+        # 值可能是贴图 id 字符串，也可能是 {"id": ..., "name": ...} 记录
+        tid = v.get("id") if isinstance(v, dict) else v
+        if tid:
+            out[str(k)] = str(tid)
+    return out
+
+
+def _mat_tag(hide: set, swap: dict) -> str:
+    """材质改动的缓存标记（隐藏 / 替换都会改变贴图结果）。"""
+    if not hide and not swap:
+        return ""
+    raw = json.dumps({"h": sorted(hide), "s": dict(sorted(swap.items()))}, sort_keys=True)
+    return "_m" + hashlib.md5(raw.encode()).hexdigest()[:8]
+
+
+def _swap_readers(swap: dict) -> dict:
+    """{"材质id": "<贴图资源 id>"} → {"材质id": 贴图 reader}。
+
+    替换贴图常常来自另一个资源文件，直接在角色所在环境里按 cab:pid 找不到，
+    所以这里按资源 id 取 reader（reader 自带所属文件，读图不受环境影响）。
+    非数字 id（旧的 "cab:pid" 写法）保持原样，由 MaterialBuilder 在当前环境里找。
+    """
+    out = {}
+    for mid, tid in swap.items():
+        s = str(tid)
+        if s.isdigit():
+            try:
+                _, r = _get_reader(int(s), deps=True)
+                if r.type.name in ("Texture2D", "Sprite", "Cubemap"):
+                    out[mid] = r
+            except Exception:
+                continue
+        else:
+            out[mid] = s
+    return out
+
+
 _preview_subdiv_cache: dict = {}
 
 
-def _subdiv_preview_glb(aid: int, subdiv: int, smooth: bool, part_levels, build_base):
+def _subdiv_preview_glb(aid: int, subdiv: int, smooth: bool, part_levels, build_base,
+                        excluded: set | None = None):
     """有细分请求时，返回「细分后世界空间网格」打成的轻量 GLB，供前端重新渲染。
 
     没有细分请求、或逐块等级全为 0（例如只选了其他模型的键）时返回 None，
@@ -818,7 +886,9 @@ def _subdiv_preview_glb(aid: int, subdiv: int, smooth: bool, part_levels, build_
     pl = _parse_part_levels(part_levels) if isinstance(part_levels, str) else dict(part_levels or {})
     if not subdiv and not pl:
         return None
-    sig = (aid, int(subdiv or 0), bool(smooth), tuple(sorted(pl.items())))
+    # 隐藏的部件会改变几何，必须进缓存签名，否则改了隐藏状态仍命中旧几何
+    ex_key = tuple(sorted(excluded or ()))
+    sig = (aid, int(subdiv or 0), bool(smooth), tuple(sorted(pl.items())), ex_key)
     hit = _preview_subdiv_cache.get(sig)
     if hit is not None:
         return hit
@@ -835,7 +905,8 @@ def _subdiv_preview_glb(aid: int, subdiv: int, smooth: bool, part_levels, build_
 
 @app.get("/api/preview/{aid}")
 def api_preview(aid: int, refresh: bool = False, textured: bool = False, exclude: str = "",
-                subdiv: int = 0, smooth: bool = True, part_levels: str = ""):
+                subdiv: int = 0, smooth: bool = True, part_levels: str = "",
+                mat_hide: str = "", mat_swap: str = ""):
     if aid < 0 or aid >= len(_state["assets"]):
         raise HTTPException(404, "资源不存在，请先扫描")
     tname = _state["assets"][aid]["type"]
@@ -854,6 +925,15 @@ def api_preview(aid: int, refresh: bool = False, textured: bool = False, exclude
         return FileResponse(png, media_type="image/png")
 
     if tname == "Mesh":
+        mhide = _parse_mat_hide(mat_hide)
+        mswap = _parse_mat_swap(mat_swap)
+        if textured and (mhide or mswap):
+            env = _load_env_deps(meta["file_path"])
+            try:
+                return Response(mesh_to_glb_textured(env, reader, mhide, _swap_readers(mswap)),
+                                media_type="model/gltf-binary")
+            except ValueError as e:
+                raise HTTPException(404, str(e))
         base = _subdiv_preview_glb(aid, subdiv, smooth, part_levels,
                                    lambda: mesh_to_glb(data))
         if base:
@@ -873,16 +953,19 @@ def api_preview(aid: int, refresh: bool = False, textured: bool = False, exclude
 
     if tname == "Character":
         ex = _parse_exclude(exclude)
+        mhide = _parse_mat_hide(mat_hide)
+        mswap = _parse_mat_swap(mat_swap)
 
         def build_char() -> bytes:
             env = _load_env_deps(meta["file_path"]) if textured else _load_env(meta["file_path"])
-            return character_to_glb(env, reader, textured=textured, exclude=ex)
+            return character_to_glb(env, reader, textured=textured, exclude=ex,
+                                    mat_hide=mhide, mat_swap=_swap_readers(mswap))
 
-        base = _subdiv_preview_glb(aid, subdiv, smooth, part_levels, build_char)
+        base = _subdiv_preview_glb(aid, subdiv, smooth, part_levels, build_char, excluded=ex)
         if base:
             return Response(base, media_type="model/gltf-binary")
         suffix = "_tex.glb" if textured else "_plain.glb"
-        glb = CACHE_DIR / f"{aid}_{reader.path_id}{_exclude_tag(ex)}{suffix}"
+        glb = CACHE_DIR / f"{aid}_{reader.path_id}{_exclude_tag(ex)}{_mat_tag(mhide, mswap)}{suffix}"
         if refresh or not glb.exists():
             glb.write_bytes(build_char())
         return FileResponse(glb, media_type="model/gltf-binary")
@@ -1077,6 +1160,48 @@ class ClipMatchJob:
 _clip_jobs: dict[int, ClipMatchJob] = {}
 
 
+_name_zh_miss: set[str] = set()   # 本进程内确定翻不出来的名字，避免每次打开面板都重试在线翻译
+
+
+def _name_zh(names: list[str]) -> dict[str, str]:
+    """批量给资源名（部件 / 材质 / 贴图）出中文释义。
+
+    先用 glossary 的离线词典拆词翻译（拼音 qunzi、英文 Skirt 都认）；
+    仍有未命中的，用项目已有的在线翻译接口兜底（未配置就跳过，不阻塞）。
+    """
+    out: dict[str, str] = {}
+    todo: list[str] = []
+    for n in names:
+        if not n:
+            continue
+        zh = glossary.explain_asset(n)["zh"]
+        if zh:
+            out[n] = zh
+        elif n not in _name_zh_miss and n not in todo:
+            todo.append(n)
+    if todo:
+        try:
+            res = translate.translate_batch(todo)      # 自带缓存与限速
+            for n, zh in (res or {}).items():
+                if zh:
+                    out[n] = zh
+            for n in todo:
+                if n not in out:
+                    _name_zh_miss.add(n)
+        except Exception:
+            # 未配置 / 额度用尽 / 断网：静默降级，只保留离线结果
+            _name_zh_miss.update(todo)
+    return out
+
+
+def _attach_zh(items: list[dict], key: str = "name", field: str = "zh"):
+    """把中文释义写回条目（就地），一起翻译减少请求次数。"""
+    zh = _name_zh([it.get(key, "") for it in items])
+    for it in items:
+        it[field] = zh.get(it.get(key, ""), "")
+    return items
+
+
 @app.get("/api/character_parts/{aid}")
 def api_character_parts(aid: int):
     meta, reader = _get_reader(aid, deps=True)
@@ -1084,7 +1209,26 @@ def api_character_parts(aid: int):
         raise HTTPException(400, "非角色资源")
     env = _load_env_deps(meta["file_path"])
     parts = character_parts(env, reader)
+    _attach_zh(parts)      # 中文释义（qunzi → 裙子 / Eyelashes → 睫毛）
     return {"parts": parts, "total": len(parts)}
+
+
+@app.get("/api/materials/{aid}")
+def api_materials(aid: int):
+    """角色 / 单网格模型用到的材质与底色贴图清单（材质面板用）。"""
+    meta, reader = _get_reader(aid, deps=True)
+    tname = meta["type"]
+    if tname not in ("Character", "Mesh"):
+        raise HTTPException(400, "仅角色或模型支持材质列表")
+    env = _load_env_deps(meta["file_path"])
+    mats = character_materials(env, reader) if tname == "Character" else mesh_materials(env, reader)
+    zh = _name_zh([m.get("name", "") for m in mats] +
+                  [((m.get("texture") or {}).get("name") or "") for m in mats])
+    for m in mats:
+        m["zh"] = zh.get(m.get("name", ""), "")
+        if m.get("texture"):
+            m["texture"]["zh"] = zh.get(m["texture"].get("name", ""), "")
+    return {"materials": mats, "total": len(mats)}
 
 
 @app.get("/api/character_clips/{aid}")
@@ -1140,6 +1284,16 @@ def api_character_bind(aid: int, req: BindReq):
     return {"binds": _resolve_clips(entries)}
 
 
+def _model_bytes(glb: bytes, fmt: str, subdiv: int = 0, smooth: bool = True,
+                 part_levels: dict | None = None):
+    """转换成目标格式的字节内容（预览/下载/写盘共用）。"""
+    if fmt == "obj":
+        return glb_to_obj(glb, subdiv, smooth, part_levels).encode("utf-8")
+    if fmt == "3mf":
+        return glb_to_3mf(glb, subdiv, smooth, part_levels)
+    return glb
+
+
 def _model_response(glb: bytes, fmt: str, subdiv: int = 0, smooth: bool = True,
                     part_levels: dict | None = None):
     if fmt == "obj":
@@ -1148,6 +1302,23 @@ def _model_response(glb: bytes, fmt: str, subdiv: int = 0, smooth: bool = True,
     if fmt == "3mf":
         return Response(glb_to_3mf(glb, subdiv, smooth, part_levels), media_type="model/3mf")
     return Response(glb, media_type="model/gltf-binary")
+
+
+def _save_model_file(out_dir: str, base: str, body: bytes, ext: str) -> dict:
+    """把模型字节写到用户指定目录（同名自动加序号，不覆盖已有文件）。"""
+    d = Path(out_dir).expanduser()
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except Exception as e:
+        raise HTTPException(400, f"无法创建导出目录：{e}")
+    name = _safe_name(base) or "model"
+    p = d / f"{name}.{ext}"
+    i = 1
+    while p.exists():
+        p = d / f"{name}_{i}.{ext}"
+        i += 1
+    p.write_bytes(body)
+    return {"path": str(p), "bytes": len(body), "format": ext}
 
 
 def _parse_part_levels(s: str) -> dict:
@@ -1172,7 +1343,8 @@ def _parse_part_levels(s: str) -> dict:
 def api_character_anim(aid: int, clip: int, textured: bool = False,
                        pose: float | None = None, refresh: bool = False, exclude: str = "",
                        format: str = "glb", subdiv: int = 0, smooth: bool = True,
-                       part_levels: str = ""):
+                       part_levels: str = "", out_dir: str = "",
+                       mat_hide: str = "", mat_swap: str = ""):
     meta, reader = _get_reader(aid, deps=textured)
     if meta["type"] != "Character":
         raise HTTPException(400, "非角色资源")
@@ -1184,29 +1356,124 @@ def api_character_anim(aid: int, clip: int, textured: bool = False,
     except Exception as e:
         raise HTTPException(500, f"动画读取失败: {e}")
     ex = _parse_exclude(exclude)
+    mhide = _parse_mat_hide(mat_hide)
+    mswap = _parse_mat_swap(mat_swap)
     env = _load_env_deps(meta["file_path"]) if textured else _load_env(meta["file_path"])
+
+    def respond(glb: bytes, pl: dict):
+        """按需写盘（有 out_dir）或直接返回文件流。"""
+        if out_dir:
+            body = _model_bytes(glb, format, subdiv, smooth, pl)
+            suffix = f"_t{pose:.2f}" if pose is not None else ""
+            base = f"{meta['name']}_{cmeta['name']}{suffix}"
+            return _save_model_file(out_dir, base, body, format)
+        return _model_response(glb, format, subdiv, smooth, pl)
+
     try:
         if pose is not None:
             glb = character_to_glb(env, reader, textured=textured,
-                                   clip=clip_data, pose_time=pose, exclude=ex)
-            return _model_response(glb, format, subdiv, smooth, _parse_part_levels(part_levels))
+                                   clip=clip_data, pose_time=pose, exclude=ex,
+                                   mat_hide=mhide, mat_swap=_swap_readers(mswap))
+            return respond(glb, _parse_part_levels(part_levels))
         pl = _parse_part_levels(part_levels)
-        if pl and format != "glb":
+        if (pl or out_dir) and format != "glb":
             # 磁盘缓存里的 GLB 可能是不带部件标识的旧版本 → 按部件细分时现组一遍
-            glb = character_to_glb(env, reader, textured=textured, clip=clip_data, exclude=ex)
-            return _model_response(glb, format, subdiv, smooth, pl)
+            glb = character_to_glb(env, reader, textured=textured, clip=clip_data,
+                                   exclude=ex, mat_hide=mhide, mat_swap=_swap_readers(mswap))
+            return respond(glb, pl)
         suffix = "_tex" if textured else "_plain"
-        cache = CACHE_DIR / f"{aid}_{reader.path_id}_anim{clip}{_exclude_tag(ex)}{suffix}.glb"
+        cache = (CACHE_DIR /
+                 f"{aid}_{reader.path_id}_anim{clip}{_exclude_tag(ex)}{_mat_tag(mhide, mswap)}{suffix}.glb")
         if refresh or not cache.exists():
-            cache.write_bytes(character_to_glb(env, reader, textured=textured, clip=clip_data, exclude=ex))
-        if format == "glb":
+            cache.write_bytes(character_to_glb(env, reader, textured=textured, clip=clip_data,
+                                               exclude=ex, mat_hide=mhide, mat_swap=_swap_readers(mswap)))
+        if format == "glb" and not out_dir:
             return FileResponse(cache, media_type="model/gltf-binary")
-        return _model_response(cache.read_bytes(), format, subdiv, smooth, pl)
+        return respond(cache.read_bytes(), pl)
     except ValueError as e:
         raise HTTPException(404, str(e))
 
 
-# ---------- 参数编辑（离线单机 modding，非破坏性：导出到 exports，不覆盖原文件） ----------
+# ---------- 双角色联动（任意项目通用：两名角色各播自己的动画，合并预览 / 导出） ----------
+
+class LinkedSide(BaseModel):
+    aid: int
+    clip: int
+    exclude: str = ""
+    mat_hide: str = ""
+    mat_swap: str = ""
+
+
+class LinkedExportReq(BaseModel):
+    a: LinkedSide
+    b: LinkedSide
+    x: float = 0.0          # 对位：沿 X 的间距（米）
+    y: float = 0.0          # 高度差（米）
+    z: float = 0.0          # 前后错位（米）
+    rot_y: float = 0.0      # 搭档朝向（度）
+    formats: list[str] = ["glb"]
+    subdiv: int = 0
+    smooth: bool = True
+    pose: float | None = None   # 静态格式（3MF / OBJ）烘焙的时间点，None → 0
+    out_dir: str = ""
+
+
+def _linked_side_glb(side: LinkedSide, pose: float | None = None) -> tuple[bytes, dict]:
+    """单个角色 → GLB；pose 不为 None 时烘焙该帧姿态（用于静态格式）。"""
+    meta, reader = _get_reader(side.aid, deps=True)
+    if meta["type"] != "Character":
+        raise HTTPException(400, f"{meta['name']} 不是角色资源")
+    cmeta, creader = _get_reader(side.clip)
+    if cmeta["type"] != "AnimationClip":
+        raise HTTPException(400, "非动画资源")
+    try:
+        clip_data = creader.read()
+    except Exception as e:
+        raise HTTPException(500, f"动画读取失败: {e}")
+    env = _load_env_deps(meta["file_path"])
+    try:
+        glb = character_to_glb(env, reader, textured=True, clip=clip_data, pose_time=pose,
+                               exclude=_parse_exclude(side.exclude),
+                               mat_hide=_parse_mat_hide(side.mat_hide),
+                               mat_swap=_swap_readers(_parse_mat_swap(side.mat_swap)))
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+    return glb, meta
+
+
+@app.post("/api/linked/export")
+def api_linked_export(req: LinkedExportReq):
+    """把两名角色（各自动画 + 对位）合并导出：GLB 带动画，3MF / OBJ 导出当前帧姿态。"""
+    out_dir = req.out_dir or ""
+    if not out_dir:
+        raise HTTPException(400, "未指定输出目录")
+    glb_a, ma = _linked_side_glb(req.a)
+    glb_b, mb = _linked_side_glb(req.b)
+    xf_a = {"x": -req.x / 2.0, "y": 0.0, "z": 0.0}
+    xf_b = {"x": req.x / 2.0, "y": req.y, "z": req.z, "r": req.rot_y}
+    base = _safe_name(f"{ma['name']}+{mb['name']}_联动")
+    written, failed = [], []
+    for fmt in (req.formats or ["glb"]):
+        try:
+            if fmt == "glb":
+                body = merge_glb([(glb_a, xf_a, ma["name"]), (glb_b, xf_b, mb["name"])])
+            else:
+                # 静态格式要的是"当前这一帧"的联合姿态 → 两端都按 pose 烘焙后合并
+                t = 0.0 if req.pose is None else req.pose
+                pa, _ = _linked_side_glb(req.a, pose=t)
+                pb, _ = _linked_side_glb(req.b, pose=t)
+                merged = merge_glb([(pa, xf_a, ma["name"]), (pb, xf_b, mb["name"])])
+                if fmt == "obj":
+                    body = glb_to_obj(merged, req.subdiv, req.smooth).encode("utf-8")
+                else:
+                    body = glb_to_3mf(merged, req.subdiv, req.smooth)
+            written.append(_save_model_file(out_dir, base, body, fmt))
+        except Exception as e:
+            failed.append({"format": fmt, "error": str(e)})
+    if not written:
+        raise HTTPException(500, "导出失败：" + (failed[0]["error"] if failed else "未知错误"))
+    return {"files": written, "failed": failed, "out_dir": out_dir,
+            "a": ma["name"], "b": mb["name"]}
 
 _edit_envs: dict[str, object] = {}   # file_path -> 已修改待导出的 UnityPy 环境
 _edit_pending: dict[int, dict] = {}  # aid -> 修改记录
@@ -1944,10 +2211,12 @@ def api_translate(req: TranslateReq):
 
 class ExportJob:
     def __init__(self, ids: list[int], out_dir: Path, mesh_formats: list[str],
-                 subdiv: int = 0, smooth: bool = True, part_levels: dict | None = None):
+                 subdiv: int = 0, smooth: bool = True, part_levels: dict | None = None,
+                 edits: dict | None = None):
         self.ids = ids
         self.out_dir = out_dir
         self.mesh_formats = mesh_formats
+        self.edits = edits or {}
         self.subdiv = max(0, min(3, int(subdiv or 0)))
         self.smooth = bool(smooth)
         self.part_levels = {str(k): max(0, min(3, int(v)))
@@ -1956,7 +2225,10 @@ class ExportJob:
         self.done = 0
         self.current = ""
         self.errors: list[str] = []
+        self.failed: list[int] = []
         self.written: list[str] = []
+        self.started = time.time()
+        self.ended: float | None = None
         self._lock = threading.Lock()
         self._cancelled = False
         threading.Thread(target=self._run, daemon=True).start()
@@ -1965,6 +2237,18 @@ class ExportJob:
         with self._lock:
             self._cancelled = True
             self.state = "cancelled"
+
+    def _edit_args(self, aid: int):
+        """取该资源在预览里做过的不显示部件 / 隐藏材质 / 替换材质设置。"""
+        e = self.edits.get(str(aid)) or {}
+        ex = set(e.get("exclude") or [])
+        hide = set(e.get("hide") or [])
+        swap = {}
+        for k, v in (e.get("swap") or {}).items():
+            tid = v.get("id") if isinstance(v, dict) else v
+            if tid:
+                swap[str(k)] = str(tid)
+        return ex, hide, swap
 
     def _write(self, sub: str, name: str, ext: str, content: bytes | str):
         d = self.out_dir / sub
@@ -1997,11 +2281,20 @@ class ExportJob:
                         need_glb = "glb" in self.mesh_formats
                         need_3mf = "3mf" in self.mesh_formats
                         need_obj = "obj" in self.mesh_formats
+                        _ex, mhide, mswap = self._edit_args(aid)
                         # 单网格模型没有部件标识：用 "a<id>" 作为整体细分的键
                         mesh_key = f"a{aid}"
                         lvl = self.part_levels.get(mesh_key, self.subdiv)
                         # 细分 / 3MF 都需要世界空间网格，统一走 GLB 管线
-                        glb = mesh_to_glb(data) if (need_glb or need_3mf or (need_obj and lvl)) else None
+                        if (mhide or mswap) and (need_glb or need_3mf or need_obj):
+                            # 有材质改动 → 走带贴图的管线，导出与预览一致
+                            _, treader = _get_reader(aid, deps=True)
+                            glb = mesh_to_glb_textured(_load_env_deps(meta["file_path"]),
+                                                       treader, mhide, mswap)
+                        elif need_glb or need_3mf or (need_obj and lvl):
+                            glb = mesh_to_glb(data)
+                        else:
+                            glb = None
                         if need_glb:
                             self._write(tname, name, ".glb", glb)
                         if need_obj:
@@ -2022,9 +2315,11 @@ class ExportJob:
                     elif tname == "Character":
                         fmts = self.mesh_formats
                         if any(f in fmts for f in ("glb", "obj", "3mf")):
+                            ex, mhide, mswap = self._edit_args(aid)
                             _, reader = _get_reader(aid, deps=True)
                             glb = character_to_glb(_load_env_deps(meta["file_path"]), reader,
-                                                   textured="glb" in fmts)
+                                                   textured="glb" in fmts,
+                                                   exclude=ex, mat_hide=mhide, mat_swap=_swap_readers(mswap))
                             if "glb" in fmts:
                                 self._write(tname, name, ".glb", glb)
                             if "obj" in fmts:
@@ -2058,6 +2353,7 @@ class ExportJob:
                 except Exception as e:
                     with self._lock:
                         self.errors.append(f"{name}: {e}")
+                        self.failed.append(aid)
                 with self._lock:
                     self.done += 1
             if not self._cancelled:
@@ -2066,12 +2362,21 @@ class ExportJob:
             if not self._cancelled:
                 self.state = "error"
                 self.errors.append(str(e))
+        finally:
+            self.ended = time.time()
 
     def status(self):
         with self._lock:
+            now = self.ended or time.time()
             return {"state": self.state, "done": self.done, "total": len(self.ids),
                     "current": self.current, "errors": self.errors[:50],
-                    "out_dir": str(self.out_dir), "written_count": len(self.written)}
+                    "out_dir": str(self.out_dir), "written_count": len(self.written),
+                    "files": [Path(p).name for p in self.written[-300:]],
+                    "failed_ids": self.failed[:5000], "failed_count": len(self.failed),
+                    "elapsed": round(now - self.started, 1),
+                    "started_at": self.started,
+                    "formats": self.mesh_formats,
+                    "subdiv": self.subdiv, "smooth": self.smooth}
 
 
 @app.post("/api/export")
@@ -2080,12 +2385,11 @@ def api_export(req: ExportReq):
         raise HTTPException(400, "请先扫描资源")
     if _state["export"] and _state["export"].state == "running":
         raise HTTPException(409, "已有导出任务进行中")
-    game = "game"
-    if _state["detect"] and _state["detect"].get("root"):
-        game = Path(_state["detect"]["root"]).name
-    out = Path(req.out_dir) if req.out_dir else DEFAULT_EXPORT_DIR / _safe_name(game)
+    if not (req.out_dir or "").strip():
+        raise HTTPException(400, "请指定导出目录（不再默认导出到 exports）")
+    out = Path(req.out_dir.strip()).expanduser()
     _state["export"] = ExportJob(req.ids, out, req.mesh_formats, req.subdiv, req.smooth,
-                                 req.part_levels)
+                                 req.part_levels, req.edits)
     return {"started": True, "out_dir": str(out)}
 
 
@@ -2095,6 +2399,43 @@ def api_export_status():
     return job.status() if job else {"state": "idle"}
 
 
+@app.post("/api/export/cancel")
+def api_export_cancel():
+    job: ExportJob | None = _state["export"]
+    if job is None or job.state != "running":
+        return {"state": job.state if job else "idle"}
+    job.cancel()
+    return {"state": job.state}
+
+
+@app.get("/api/pick_folder")
+def api_pick_folder(initial: str = ""):
+    """弹出系统原生文件夹选择框（本机桌面应用，在服务端弹窗），返回所选路径。
+
+    前端导出目录选完即用，不再自建目录浏览 UI。
+    """
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+    except Exception as e:  # 无 tk 的极简环境
+        raise HTTPException(500, f"系统对话框不可用：{e}")
+    root = None
+    try:
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        path = filedialog.askdirectory(initialdir=initial or None, parent=root,
+                                       title="选择导出目录", mustexist=False)
+    except Exception as e:
+        raise HTTPException(500, f"打开文件夹选择失败：{e}")
+    finally:
+        try:
+            root and root.destroy()
+        except Exception:
+            pass
+    return {"path": path or "", "cancelled": not path}
+
+
 @app.post("/api/open_folder")
 def api_open_folder(req: PathReq):
     p = Path(req.path)
@@ -2102,6 +2443,96 @@ def api_open_folder(req: PathReq):
         raise HTTPException(404, "目录不存在")
     os.startfile(str(p))  # noqa: S606 — 本地工具，打开资源管理器
     return {"ok": True}
+
+
+# ---------- 缓存管理 ----------
+
+def _path_usage(p: Path) -> tuple[int, int]:
+    """返回 (文件数, 字节数)。"""
+    n = b = 0
+    try:
+        if p.is_file():
+            return 1, p.stat().st_size
+        for f in p.rglob("*"):
+            if f.is_file():
+                n += 1
+                try:
+                    b += f.stat().st_size
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return n, b
+
+
+def _cache_categories():
+    pn, pb = 0, 0
+    for pat in ("*.glb", "*.png"):
+        for f in CACHE_DIR.glob(pat):
+            pn += 1
+            try:
+                pb += f.stat().st_size
+            except OSError:
+                pass
+    cats = [
+        {"key": "preview", "name": "预览缓存（模型 / 贴图）", "files": pn, "size": pb,
+         "path": str(CACHE_DIR), "hint": "预览时生成的 GLB / PNG，删除后下次预览重新生成"},
+        {"key": "thumbs", "name": "列表缩略图", "files": 0, "size": 0,
+         "path": str(THUMB_DIR), "hint": "列表缩略图缓存，删除后按需重新生成"},
+        {"key": "clipmatch", "name": "动画匹配结果", "files": 0, "size": 0,
+         "path": str(CLIPMATCH_DIR), "hint": "兼容动画检索结果，删除后需重新检索"},
+        {"key": "containers", "name": "APK / OBB 解包容器", "files": 0, "size": 0,
+         "path": str(CACHE_DIR / "containers"), "hint": "解包出的游戏数据，删除后重新打开项目会再解包"},
+        {"key": "manifests", "name": "扫描清单", "files": 0, "size": 0,
+         "path": str(MANIFEST_DIR), "hint": "资源清单，删除后需要重新扫描该项目"},
+        {"key": "orig_backup", "name": "原文件备份（用于一键还原）", "files": 0, "size": 0,
+         "path": str(CACHE_DIR / "orig_backup"), "hint": "参数改动前的原 bundle 备份，删除后无法再一键还原", "danger": True},
+    ]
+    for c in cats[1:]:
+        c["files"], c["size"] = _path_usage(Path(c["path"]))
+    return cats
+
+
+@app.get("/api/cache/info")
+def api_cache_info():
+    cats = _cache_categories()
+    tn, tb = _path_usage(CACHE_DIR)
+    return {"categories": cats, "dir": str(CACHE_DIR),
+            "total": {"files": tn, "size": tb}}
+
+
+class CacheCleanReq(BaseModel):
+    scopes: list[str] = []
+
+
+@app.post("/api/cache/clean")
+def api_cache_clean(req: CacheCleanReq):
+    cats = {c["key"]: c for c in _cache_categories()}
+    scopes = [s for s in (req.scopes or []) if s in cats]
+    if not scopes:
+        raise HTTPException(400, "未选择要清理的缓存")
+    freed = files = 0
+    if "preview" in scopes:
+        for pat in ("*.glb", "*.png"):
+            for f in CACHE_DIR.glob(pat):
+                try:
+                    freed += f.stat().st_size
+                    f.unlink()
+                    files += 1
+                except OSError:
+                    pass
+    for key in scopes:
+        if key == "preview":
+            continue
+        p = Path(cats[key]["path"])
+        if not p.exists():
+            continue
+        n, b = _path_usage(p)
+        shutil.rmtree(p, ignore_errors=True)
+        p.mkdir(parents=True, exist_ok=True)
+        freed += b
+        files += n
+    return {"freed": freed, "removed": files, "scopes": scopes, "info": api_cache_info()}
 
 
 # ---------- 修改指南（离线单机 modding 分析 + 结论笔记） ----------

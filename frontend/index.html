@@ -1,10 +1,10 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Asset Explorer · 游戏资源提取</title>
-<link rel="stylesheet" href="/style.css?v=33">
+<link rel="stylesheet" href="/style.css?v=44">
 <script type="importmap">
 {
   "imports": {
@@ -23,6 +23,7 @@
   </div>
   <button id="btnDetect" class="btn">识别引擎</button>
   <button id="btnScan" class="btn primary" disabled>扫描资源</button>
+  <button id="btnCache" class="btn" title="缓存占用与清理">缓存</button>
   <div id="engineBadge" class="badge hidden"></div>
   <div id="scanProgress" class="progress hidden"><div class="bar"></div><span class="label"></span></div>
   <button id="btnScanPause" class="btn small hidden">暂停</button>
@@ -91,7 +92,7 @@
         <select id="animExportFmt" class="anim-fmt" title="导出当前帧的格式">
           <option value="glb">GLB</option>
           <option value="obj">OBJ</option>
-          <option value="3mf">3MF</option>
+          <option value="3mf" selected>3MF</option>
         </select>
         <button id="animExportFrame" class="btn small primary" disabled title="导出当前帧（细分等级跟随批量导出面板设置）">导出当前帧</button>
         <button id="animClose" class="btn small ghost">退出动画</button>
@@ -117,6 +118,72 @@
       </div>
       <div id="partsList" class="parts-list"></div>
       <div class="parts-foot">取消勾选的部件不组装；右侧 ×4 / ×16 / ×64 为该部件细分等级：改完立即按新网格重渲染，导出 OBJ / 3MF 同样生效</div>
+    </div>
+    <div id="matPanel" class="parts-panel mat-panel hidden">
+      <div class="parts-head">
+        <span class="parts-title">材质贴图 <b id="matCount">0/0</b></span>
+        <div class="parts-tools">
+          <button id="matAll" class="btn small ghost" title="所有材质都使用各自贴图">一键贴图</button>
+          <button id="matPlain" class="btn small ghost" title="去除所有材质贴图，只看素模">素模</button>
+          <button id="matClose" class="btn small ghost" title="关闭">✕</button>
+        </div>
+      </div>
+      <div id="matList" class="parts-list"></div>
+      <div class="parts-foot">勾选＝显示该材质贴图，取消＝该材质变素色；「替换」可换成其他贴图，替换后行内出现「还原」。调整材质时按原始面数预览（细分暂不与贴图叠加）</div>
+    </div>
+    <div id="linkPanel" class="parts-panel link-panel hidden">
+      <div class="parts-head">
+        <span class="parts-title">双角色联动 <b id="linkCount">1 人</b></span>
+        <div class="parts-tools">
+          <button id="linkClose" class="btn small ghost" title="关闭">✕</button>
+        </div>
+      </div>
+      <div class="link-body">
+        <div class="link-row">
+          <span class="link-tag">A</span>
+          <span id="linkAName" class="link-name">—</span>
+          <button id="linkAPick" class="btn small ghost">选动画</button>
+          <span id="linkAClip" class="link-clip">未选动画</span>
+        </div>
+        <div class="link-row">
+          <span class="link-tag">B</span>
+          <input id="linkSearch" type="text" placeholder="搜索搭档角色…">
+          <button id="linkBPick" class="btn small ghost" disabled>选动画</button>
+          <span id="linkBClip" class="link-clip">—</span>
+        </div>
+        <div id="linkCharList" class="link-list hidden"></div>
+        <div class="link-place">
+          <label title="两名角色在 X 轴上的间距"><span>间距</span><input id="linkGap" type="range" min="0" max="4" step="0.05" value="1.2"><b id="linkGapV">1.20</b></label>
+          <label title="搭档的高度差"><span>高度</span><input id="linkLift" type="range" min="-0.6" max="1" step="0.02" value="0"><b id="linkLiftV">0.00</b></label>
+          <label title="搭档的前后错位"><span>前后</span><input id="linkFwd" type="range" min="-1.5" max="1.5" step="0.02" value="0"><b id="linkFwdV">0.00</b></label>
+          <label title="搭档的朝向"><span>朝向</span>
+            <select id="linkRot">
+              <option value="0">0°</option>
+              <option value="90">90°</option>
+              <option value="180" selected>180°</option>
+              <option value="-90">-90°</option>
+            </select>
+          </label>
+        </div>
+        <div class="link-play">
+          <button id="linkPlay" class="btn small" disabled>暂停</button>
+          <input id="linkSeek" type="range" min="0" max="1000" value="0" disabled>
+          <span id="linkTime">--</span>
+          <select id="linkFmt" class="anim-fmt" title="GLB 带动画；3MF / OBJ 导出当前帧">
+            <option value="glb">GLB</option>
+            <option value="obj">OBJ</option>
+            <option value="3mf" selected>3MF</option>
+          </select>
+          <button id="linkExport" class="btn small primary" disabled title="把当前两名角色与对位导出（走系统目录对话框）">导出联动</button>
+        </div>
+        <div id="linkClipBox" class="link-clipbox hidden">
+          <div class="link-cliphead"><span id="linkClipTarget">选择动画</span>
+            <button id="linkClipMatch" class="btn small ghost">自动匹配兼容</button></div>
+          <input id="linkClipSearch" type="text" placeholder="搜索动画名称…">
+          <div id="linkClipList" class="anim-list"></div>
+        </div>
+        <div class="parts-foot">A / B 各播自己的动画、共用一条时间轴；对位只改位置与朝向。导出 GLB 带两条动画通道，3MF / OBJ 导出当前帧</div>
+      </div>
     </div>
     <div id="previewMeta"></div>
   </section>
@@ -177,14 +244,26 @@
   </div>
 </div>
 
+<div id="cacheDialog" class="dialog hidden">
+  <div class="dialog-box">
+    <h3>缓存管理</h3>
+    <div id="cacheTotal" class="cache-total"></div>
+    <div id="cacheList" class="cache-list"></div>
+    <p class="edit-note">预览 / 缩略图 / 动画匹配结果删掉后会自动重建；扫描清单与解包容器删掉后需重新扫描或重新解包；原文件备份删掉后「脚本还原」将不可用。</p>
+    <div class="dialog-btns">
+      <button id="btnCacheClean" class="btn primary">清理所选</button>
+      <button id="btnCacheClose" class="btn">关闭</button>
+    </div>
+  </div>
+</div>
+
 <div id="exportDialog" class="dialog hidden">
   <div class="dialog-box">
     <h3>批量导出</h3>
-    <label>输出目录<input id="exportDir" type="text" placeholder="留空使用默认 exports\<游戏名>"></label>
     <label class="row">模型格式
-      <span><input type="checkbox" id="fmtGlb" checked> GLB</span>
-      <span><input type="checkbox" id="fmtObj" checked> OBJ</span>
-      <span><input type="checkbox" id="fmt3mf"> 3MF</span>
+      <span><input type="checkbox" id="fmtGlb"> GLB</span>
+      <span><input type="checkbox" id="fmtObj"> OBJ</span>
+      <span><input type="checkbox" id="fmt3mf" checked> 3MF（默认）</span>
     </label>
     <label class="row">细分精度
       <select id="exportSubdiv">
@@ -197,10 +276,38 @@
     </label>
     <p class="edit-note">尺寸单位：OBJ / 3MF 为毫米（3MF 原生 mm、Z-up）；GLB 遵循 glTF 规范为米值（1 单位 = 1 米，<code>asset.extras</code> 标注）。细分仅作用于 OBJ / 3MF：低模曲面更圆滑、打印更细腻；取消「平滑」则用线性细分保留棱角（硬表面）。</p>
     <div id="exportProgress" class="progress hidden"><div class="bar"></div><span class="label"></span></div>
+    <div id="exportRunRow" class="export-run hidden">
+      <span id="exportElapsed" class="dim"></span>
+      <button id="btnExportCancel" class="btn small ghost">取消导出</button>
+    </div>
+    <div id="exportDone" class="export-done hidden">
+      <div id="exportSummary"></div>
+      <div id="exportFiles" class="export-files"></div>
+      <div class="export-done-btns">
+        <button id="btnExportOpenDir" class="btn small">打开所在文件夹</button>
+        <button id="btnExportRetry" class="btn small hidden">重试失败项</button>
+      </div>
+    </div>
     <div id="exportErrors"></div>
+    <div id="exportHistBox" class="export-hist hidden">
+      <div class="hist-title">最近导出 <span class="dim">（点条目可重新导出）</span></div>
+      <div id="exportHistoryList"></div>
+    </div>
     <div class="dialog-btns">
       <button id="btnExportStart" class="btn primary">开始导出</button>
       <button id="btnExportClose" class="btn">关闭</button>
+    </div>
+  </div>
+</div>
+
+<div id="texDialog" class="dialog hidden">
+  <div class="dialog-box tex-box">
+    <h3 id="texDialogTitle">选择替换贴图</h3>
+    <input id="texSearch" type="text" placeholder="搜索贴图名称（Texture2D）…" spellcheck="false">
+    <div id="texList" class="tex-list"></div>
+    <div class="dialog-btns">
+      <button id="texReset" class="btn">还原为该材质原贴图</button>
+      <button id="texCancel" class="btn">取消</button>
     </div>
   </div>
 </div>
@@ -355,6 +462,6 @@
 </div>
 
 <div id="toast" class="hidden"></div>
-<script type="module" src="/app.js?v=59"></script>
+<script type="module" src="/app.js?v=75"></script>
 </body>
 </html>
