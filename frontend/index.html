@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Asset Explorer · 游戏资源提取</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%233780f6'/%3E%3Ctext x='16' y='23' font-size='18' font-family='sans-serif' fill='white' text-anchor='middle'%3EA%3C/text%3E%3C/svg%3E">
-<link rel="stylesheet" href="/style.css?v=45">
+<link rel="stylesheet" href="/style.css?v=48">
 <script type="importmap">
 {
   "imports": {
@@ -149,6 +149,7 @@
         <div class="link-row">
           <span class="link-tag">B</span>
           <input id="linkSearch" type="text" placeholder="搜索搭档角色…">
+          <span id="linkBName" class="link-name" title="">未选搭档</span>
           <button id="linkBPick" class="btn small ghost" disabled>选动画</button>
           <span id="linkBClip" class="link-clip">—</span>
         </div>
@@ -463,6 +464,6 @@
 </div>
 
 <div id="toast" class="hidden"></div>
-<script type="module" src="/app.js?v=77"></script>
+<script type="module" src="/app.js?v=80"></script>
 </body>
 </html>

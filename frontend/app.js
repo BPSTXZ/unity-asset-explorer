@@ -1834,7 +1834,7 @@ const link = {
   groupA: null, groupB: null, root: null,
   mixerA: null, mixerB: null, actA: null, actB: null,
   durA: 0, durB: 0, duration: 0, time: 0, playing: true, seeking: false,
-  pickSide: null, clips: [], scanTimer: null, clipCache: {},
+  pickSide: null, clips: [], scanTimer: null, clipCache: {}, loadSeq: 0, dockRO: null,
   place: { gap: 1.2, lift: 0, fwd: 0, rot: 180 },
 };
 function linkPlaceText() {
@@ -1907,6 +1907,8 @@ function openLinkPanel(a, textured) {
   $('linkAClip').classList.toggle('on', !!link.aClip);
   $('linkBClip').textContent = link.bClipName || '—';
   $('linkBClip').classList.toggle('on', !!link.bClip);
+  $('linkBName').textContent = link.b?.name || '未选搭档';
+  $('linkBName').title = link.b?.name || '';
   $('linkCount').textContent = link.b ? '2 人' : '1 人';
   applyLinkPlace();
   if (!wasActive) { link.time = 0; link.playing = true; }
@@ -1943,25 +1945,37 @@ async function linkSearchChars(q) {
   box.appendChild(frag);
 }
 async function selectLinkPartner(it) {
+  const seq = ++link.loadSeq;
   link.b = { id: it.id, name: it.name };
   link.bClip = null; link.bClipName = '';
+  $('linkBName').textContent = it.name;
+  $('linkBName').title = it.name;
+  $('linkSearch').value = '';
   $('linkBClip').textContent = '加载可用动画…';
   $('linkBClip').classList.remove('on');
   $('linkBPick').disabled = false;
   $('linkCount').textContent = '2 人';
   $('linkCharList').classList.add('hidden');
-  // 默认取该角色已绑定的第一条动画，没有就让用户主动选
+  // 默认取该角色已绑定的第一条动画；没有绑定就自动匹配一条兼容的，否则 B 根本不会加载
+  let cid = null, cname = '';
   try {
     const r = await (await api(`/api/character_binds/${it.id}`)).json();
-    const binds = r.binds || [];
-    if (binds.length) {
-      link.bClip = binds[0].id; link.bClipName = binds[0].name;
-      $('linkBClip').textContent = link.bClipName;
-      $('linkBClip').classList.add('on');
-    } else {
-      $('linkBClip').textContent = '未选动画（点「选动画」）';
-    }
-  } catch { $('linkBClip').textContent = '未选动画'; }
+    const b = (r.binds || [])[0];
+    if (b) { cid = b.id; cname = b.name; }
+  } catch {}
+  if (seq !== link.loadSeq || !link.active) return;
+  if (cid) {
+    link.bClip = cid; link.bClipName = cname;
+    $('linkBClip').textContent = cname;
+    $('linkBClip').classList.add('on');
+    $('linkBClip').title = '';
+  } else {
+    // 没绑定动画：先静态把人摆上来，动画交给「选动画 / 自动匹配兼容」
+    link.bClip = null; link.bClipName = '';
+    $('linkBClip').textContent = '未绑定动画';
+    $('linkBClip').classList.remove('on');
+    $('linkBClip').title = '该角色没有已绑定动画，先按静态姿势摆放；点「选动画」或「自动匹配兼容」再挑一条';
+  }
   linkReload();
 }
 function linkPickClip(side) {
@@ -2042,7 +2056,13 @@ function renderLinkClips(items, matched = false) {
 function linkUrl(side) {
   const rec = side === 'a' ? link.a : link.b;
   const clip = side === 'a' ? link.aClip : link.bClip;
-  if (!rec || !clip) return null;
+  if (!rec) return null;
+  if (!clip) {
+    // 没有动画也照样把搭档摆上来（静态姿势），否则选了角色却看不到人
+    if (side === 'a') return null;
+    return `/api/preview/${rec.id}?textured=${link.textured ? 1 : 0}` +
+      partsExcludeQuery(rec.id) + matQuery(rec.id, link.textured);
+  }
   return `/api/character_anim/${rec.id}?clip=${clip}&textured=${link.textured ? 1 : 0}` +
     partsExcludeQuery(rec.id) + matQuery(rec.id, link.textured);
 }
@@ -2104,7 +2124,7 @@ async function linkReload() {
 }
 function linkExportHint() {
   const wrap = $('linkExport');
-  if (!link.bClip) { wrap.title = '给搭档 B 选择动画后才能导出联动'; return; }
+  if (!link.bClip) { wrap.title = link.b ? '搭档 B 当前是静态姿势，给它选一条动画后才能导出联动' : '给搭档 B 选择动画后才能导出联动'; return; }
   wrap.title = `导出 ${link.a?.name || 'A'} + ${link.b?.name || 'B'}（对位：间距 ${link.place.gap.toFixed(2)}m / 朝向 ${link.place.rot}°）`;
 }
 function linkTick(dt) {
