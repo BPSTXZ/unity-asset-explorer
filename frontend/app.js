@@ -1834,7 +1834,7 @@ const link = {
   groupA: null, groupB: null, root: null,
   mixerA: null, mixerB: null, actA: null, actB: null,
   durA: 0, durB: 0, duration: 0, time: 0, playing: true, seeking: false,
-  pickSide: null, clips: [], scanTimer: null, clipCache: {}, loadSeq: 0, dockRO: null,
+  pickSide: null, clips: [], scanTimer: null, clipCache: {}, loadSeq: 0, dockRO: null, favs: [],
   place: { gap: 1.2, lift: 0, fwd: 0, rot: 180 },
 };
 function linkPlaceText() {
@@ -1859,6 +1859,7 @@ function hideLinkPanel() {
   $('linkPanel').classList.add('hidden');
   $('linkCharList').classList.add('hidden');
   $('linkClipBox').classList.add('hidden');
+  $('linkFavBox').classList.add('hidden');
   $('previewBody').style.marginBottom = '';
   if (viewer) { viewer.mixer = null; }
   link.groupA = link.groupB = link.root = null;
@@ -1913,6 +1914,7 @@ function openLinkPanel(a, textured) {
   applyLinkPlace();
   if (!wasActive) { link.time = 0; link.playing = true; }
   syncLinkDock();
+  loadLinkFavs();
   if (!link.dockRO && window.ResizeObserver) {
     link.dockRO = new ResizeObserver(() => syncLinkDock());
     link.dockRO.observe($('linkPanel'));
@@ -2144,6 +2146,91 @@ function linkTick(dt) {
     $('linkPlay').textContent = link.playing ? '暂停' : '播放';
   }
 }
+async function saveLinkFav() {
+  if (!link.active || !link.a) return;
+  const body = {
+    a_aid: link.a.id, a_name: link.a.name,
+    a_clip_aid: link.aClip || null, a_clip_name: link.aClipName || '',
+    b_aid: link.b?.id ?? null, b_name: link.b?.name || '',
+    b_clip_aid: link.bClip || null, b_clip_name: link.bClipName || '',
+    gap: link.place.gap, lift: link.place.lift, fwd: link.place.fwd, rot: link.place.rot,
+    textured: !!link.textured,
+  };
+  try {
+    const d = await (await postJson('/api/link_favorites', body)).json();
+    toast(d.updated ? '已更新这条联动收藏' : '已收藏当前联动（点「收藏夹」可还原）');
+    await loadLinkFavs();
+  } catch (e) { toast('收藏失败：' + e.message, true); }
+}
+async function loadLinkFavs(open) {
+  try {
+    const d = await (await api('/api/link_favorites')).json();
+    link.favs = d.items || [];
+  } catch { link.favs = []; }
+  $('linkFavCount').textContent = String(link.favs.length);
+  renderLinkFavs();
+  if (open) $('linkFavBox').classList.remove('hidden');
+}
+function favMetaText(f) {
+  if (!f.ok || !f.a) return '当前项目里找不到这两个角色';
+  const f1 = (n) => (Number(n) >= 0 ? '+' : '') + Number(n).toFixed(2);
+  const aTxt = `${f.a.name}${f.a.clip_name ? ' · ' + f.a.clip_name : ' · 未选动画'}`;
+  const bTxt = f.b ? `${f.b.name}${f.b.clip_name ? ' · ' + f.b.clip_name : ' · 未绑定动画'}` : '单人';
+  return `${aTxt}  ｜  ${bTxt}  ｜  间距 ${Number(f.gap).toFixed(2)} 高 ${f1(f.lift)} 前 ${f1(f.fwd)} ${Number(f.rot)}°`;
+}
+function renderLinkFavs() {
+  const box = $('linkFavBox');
+  if (!link.favs.length) {
+    box.innerHTML = '<div class="empty">还没有联动收藏。调好两人与对位后点右上角「☆ 收藏」。</div>';
+    return;
+  }
+  box.innerHTML = '';
+  for (const f of link.favs) {
+    const el = document.createElement('div');
+    el.className = 'fav' + (f.ok ? '' : ' bad');
+    el.innerHTML = `<span class="fav-name">${esc(f.name)}</span><span class="fav-meta">${esc(favMetaText(f))}</span>` +
+      '<button class="fav-del" title="删除这条收藏">✕</button>';
+    el.querySelector('.fav-del').onclick = async (ev) => {
+      ev.stopPropagation();
+      if (!confirm(`删除收藏「${f.name}」？`)) return;
+      try {
+        await postJson('/api/link_favorites/remove', { id: f.id });
+        await loadLinkFavs();
+        toast('已删除收藏');
+      } catch (e) { toast('删除失败：' + e.message, true); }
+    };
+    el.onclick = () => applyLinkFav(f);
+    box.appendChild(el);
+  }
+}
+function applyLinkFav(f) {
+  if (!f.ok || !f.a) { toast('这条收藏在当前项目里找不到角色，请在本项目里重新收藏一次', true); return; }
+  link.a = { id: f.a.aid, name: f.a.name };
+  link.aClip = f.a.clip || null;
+  link.aClipName = f.a.clip_name || '';
+  link.b = f.b ? { id: f.b.aid, name: f.b.name } : null;
+  link.bClip = f.b?.clip || null;
+  link.bClipName = f.b?.clip_name || '';
+  link.textured = !!f.textured;
+  link.place = { gap: +f.gap, lift: +f.lift, fwd: +f.fwd, rot: +f.rot };
+  $('linkGap').value = link.place.gap;
+  $('linkLift').value = link.place.lift;
+  $('linkFwd').value = link.place.fwd;
+  $('linkRot').value = String(link.place.rot);
+  $('linkAName').textContent = link.a.name;
+  $('linkAClip').textContent = link.aClipName || '未选动画（点「选动画」）';
+  $('linkAClip').classList.toggle('on', !!link.aClip);
+  $('linkBName').textContent = link.b?.name || '未选搭档';
+  $('linkBName').title = link.b?.name || '';
+  $('linkBPick').disabled = !link.b;
+  $('linkBClip').textContent = link.b ? (link.bClipName || '未绑定动画') : '—';
+  $('linkBClip').classList.toggle('on', !!link.bClip);
+  $('linkCount').textContent = link.b ? '2 人' : '1 人';
+  $('linkFavBox').classList.add('hidden');
+  applyLinkPlace();
+  linkReload();
+  toast('已还原联动：' + f.name);
+}
 async function exportLinked() {
   if (!link.aClip || !link.bClip || !link.b) return;
   const outDir = lastExportDir || await pickExportDir();
@@ -2204,6 +2291,13 @@ $('linkSeek').oninput = (ev) => {
 };
 $('linkSeek').onchange = () => { link.seeking = false; };
 $('linkExport').onclick = exportLinked;
+$('linkFavSave').onclick = saveLinkFav;
+$('linkFavOpen').onclick = async () => {
+  const box = $('linkFavBox');
+  const willOpen = box.classList.contains('hidden');
+  box.classList.toggle('hidden', !willOpen);
+  if (willOpen) { await loadLinkFavs(); box.classList.remove('hidden'); }
+};
 $('linkClose').onclick = () => {
   const a = state.current, textured = link.textured;
   hideLinkPanel();

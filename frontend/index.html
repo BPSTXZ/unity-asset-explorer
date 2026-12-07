@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Asset Explorer · 游戏资源提取</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%233780f6'/%3E%3Ctext x='16' y='23' font-size='18' font-family='sans-serif' fill='white' text-anchor='middle'%3EA%3C/text%3E%3C/svg%3E">
-<link rel="stylesheet" href="/style.css?v=48">
+<link rel="stylesheet" href="/style.css?v=49">
 <script type="importmap">
 {
   "imports": {
@@ -136,6 +136,8 @@
       <div class="parts-head">
         <span class="parts-title">双角色联动 <b id="linkCount">1 人</b></span>
         <div class="parts-tools">
+          <button id="linkFavSave" class="btn small ghost" title="把当前 A/B 角色、各自动画和对位参数存成一条联动收藏">☆ 收藏</button>
+          <button id="linkFavOpen" class="btn small ghost" title="打开联动收藏列表">★ 收藏夹 <b id="linkFavCount">0</b></button>
           <button id="linkClose" class="btn small ghost" title="关闭">✕</button>
         </div>
       </div>
@@ -154,6 +156,7 @@
           <span id="linkBClip" class="link-clip">—</span>
         </div>
         <div id="linkCharList" class="link-list hidden"></div>
+        <div id="linkFavBox" class="link-favbox hidden"></div>
         <div class="link-place">
           <label title="两名角色在 X 轴上的间距"><span>间距</span><input id="linkGap" type="range" min="0" max="4" step="0.05" value="1.2"><b id="linkGapV">1.20</b></label>
           <label title="搭档的高度差"><span>高度</span><input id="linkLift" type="range" min="-0.6" max="1" step="0.02" value="0"><b id="linkLiftV">0.00</b></label>
@@ -464,6 +467,6 @@
 </div>
 
 <div id="toast" class="hidden"></div>
-<script type="module" src="/app.js?v=80"></script>
+<script type="module" src="/app.js?v=81"></script>
 </body>
 </html>

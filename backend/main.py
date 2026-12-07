@@ -745,6 +745,162 @@ def api_favorite_rename(req: FavKeyReq):
     raise HTTPException(404, "收藏不存在")
 
 
+# ---------- 联动收藏（角色 A/B + 各自动画 + 对位参数） ----------
+
+LINK_FAVS_FILE = CACHE_DIR / "link_favorites.json"
+_link_favs: list[dict] = []
+_link_fav_lock = threading.Lock()
+
+
+def _load_link_favs():
+    global _link_favs
+    try:
+        _link_favs = json.loads(LINK_FAVS_FILE.read_text(encoding="utf-8")) or []
+    except (OSError, ValueError):
+        _link_favs = []
+
+
+def _save_link_favs():
+    try:
+        LINK_FAVS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        LINK_FAVS_FILE.write_text(json.dumps(_link_favs, ensure_ascii=False, indent=1), encoding="utf-8")
+    except OSError:
+        pass
+
+
+_load_link_favs()
+
+
+class LinkFavReq(BaseModel):
+    name: str = ""
+    a_aid: int
+    a_name: str = ""
+    a_clip_aid: int | None = None
+    a_clip_name: str = ""
+    b_aid: int | None = None
+    b_name: str = ""
+    b_clip_aid: int | None = None
+    b_clip_name: str = ""
+    gap: float = 1.2
+    lift: float = 0.0
+    fwd: float = 0.0
+    rot: float = 180.0
+    textured: bool = True
+
+
+class LinkFavId(BaseModel):
+    id: str
+    name: str | None = None
+
+
+def _asset_key_at(aid: int | None) -> str:
+    if aid is None or aid < 0 or aid >= len(_state["assets"]):
+        return ""
+    return _asset_key(_state["assets"][aid])
+
+
+def _resolve_link_favs(project_dir: str = "") -> list[dict]:
+    """把收藏里的稳定键映射回当前清单；项目/扫描变了则标记不可用。"""
+    index = {_asset_key(a): i for i, a in enumerate(_state["assets"])}
+
+    def side(ch_key: str, clip_key: str) -> dict | None:
+        ci = index.get(ch_key)
+        if ci is None:
+            return None
+        ch = _state["assets"][ci]
+        cp = index.get(clip_key) if clip_key else None
+        return {"aid": ci, "name": ch["name"],
+                "clip": cp,
+                "clip_name": _state["assets"][cp]["name"] if cp is not None else ""}
+
+    out = []
+    for f in _link_favs:
+        a = side(f.get("a_key", ""), f.get("a_clip_key", ""))
+        b = side(f.get("b_key", ""), f.get("b_clip_key", "")) if f.get("b_key") else None
+        out.append({
+            "id": f["id"], "name": f.get("name") or "未命名联动",
+            "a": a, "b": b,
+            "a_name": f.get("a_name", ""), "b_name": f.get("b_name", ""),
+            "a_clip_name": f.get("a_clip_name", ""), "b_clip_name": f.get("b_clip_name", ""),
+            "gap": f.get("gap", 1.2), "lift": f.get("lift", 0.0),
+            "fwd": f.get("fwd", 0.0), "rot": f.get("rot", 180.0),
+            "textured": f.get("textured", True),
+            "project": f.get("project", ""),
+            "ok": bool(a),
+            "created": f.get("created", 0),
+        })
+    out.sort(key=lambda x: x.get("created") or 0, reverse=True)
+    return out
+
+
+@app.get("/api/link_favorites")
+def api_link_favs():
+    with _link_fav_lock:
+        items = _resolve_link_favs()
+    return {"total": len(items), "items": items}
+
+
+@app.post("/api/link_favorites")
+def api_link_fav_add(req: LinkFavReq):
+    a_key = _asset_key_at(req.a_aid)
+    if not a_key:
+        raise HTTPException(404, "A 角色不存在")
+    b_key = _asset_key_at(req.b_aid) if req.b_aid is not None else ""
+    a_clip_key = _asset_key_at(req.a_clip_aid) if req.a_clip_aid is not None else ""
+    b_clip_key = _asset_key_at(req.b_clip_aid) if req.b_clip_aid is not None else ""
+    proj = _state.get("scan_path") or ""
+    sig = (a_key, a_clip_key, b_key, b_clip_key)
+    name = (req.name or "").strip()[:60]
+    with _link_fav_lock:
+        for f in _link_favs:
+            same = (f.get("a_key") == a_key and f.get("a_clip_key") == a_clip_key
+                    and f.get("b_key") == b_key and f.get("b_clip_key") == b_clip_key)
+            if same and (not name or f.get("name") == name):
+                f.update({"gap": req.gap, "lift": req.lift, "fwd": req.fwd, "rot": req.rot,
+                          "textured": req.textured, "a_name": req.a_name,
+                          "b_name": req.b_name, "a_clip_name": req.a_clip_name,
+                          "b_clip_name": req.b_clip_name})
+                if name:
+                    f["name"] = name
+                _save_link_favs()
+                return {"ok": True, "id": f["id"], "updated": True}
+        fid = hashlib.md5(("|".join(sig) + name).encode("utf-8")).hexdigest()[:12]
+        _link_favs.append({
+            "id": fid, "name": name or f"{req.a_name or 'A'} + {req.b_name or 'B'}",
+            "a_key": a_key, "a_name": req.a_name, "a_clip_key": a_clip_key,
+            "a_clip_name": req.a_clip_name,
+            "b_key": b_key, "b_name": req.b_name, "b_clip_key": b_clip_key,
+            "b_clip_name": req.b_clip_name,
+            "gap": req.gap, "lift": req.lift, "fwd": req.fwd, "rot": req.rot,
+            "textured": req.textured, "project": proj, "created": time.time(),
+        })
+        _save_link_favs()
+    return {"ok": True, "id": fid}
+
+
+@app.post("/api/link_favorites/remove")
+def api_link_fav_remove(req: LinkFavId):
+    with _link_fav_lock:
+        before = len(_link_favs)
+        _link_favs[:] = [f for f in _link_favs if f["id"] != req.id]
+        _save_link_favs()
+    return {"ok": True, "removed": before - len(_link_favs)}
+
+
+@app.post("/api/link_favorites/rename")
+def api_link_fav_rename(req: LinkFavId):
+    name = (req.name or "").strip()[:60]
+    if not name:
+        raise HTTPException(400, "请填写收藏名称")
+    with _link_fav_lock:
+        for f in _link_favs:
+            if f["id"] == req.id:
+                f["name"] = name
+                _save_link_favs()
+                return {"ok": True}
+    raise HTTPException(404, "收藏不存在")
+
+
 # ---------- 预览 ----------
 
 def _texture_png(data) -> bytes:
