@@ -1859,9 +1859,22 @@ function hideLinkPanel() {
   $('linkPanel').classList.add('hidden');
   $('linkCharList').classList.add('hidden');
   $('linkClipBox').classList.add('hidden');
+  $('previewBody').style.marginBottom = '';
   if (viewer) { viewer.mixer = null; }
   link.groupA = link.groupB = link.root = null;
   link.mixerA = link.mixerB = link.actA = link.actB = null;
+}
+// 面板固定在预览区底部：画布让出等高的空间；空间不够时保住最小画布高度，面板压在画布下沿
+function syncLinkDock() {
+  const p = $('linkPanel'), body = $('previewBody');
+  if (!p || !body) return;
+  if (!link.active || p.classList.contains('hidden')) { body.style.marginBottom = ''; return; }
+  const pane = $('previewPane');
+  const head = $('previewHeader')?.offsetHeight || 0;
+  const meta = $('previewMeta')?.offsetHeight || 0;
+  const avail = (pane?.clientHeight || 0) - head - meta;
+  const reserve = Math.min(p.offsetHeight, Math.max(0, avail - 180));
+  body.style.marginBottom = reserve > 4 ? reserve + 'px' : '';
 }
 function openLinkPanel(a, textured) {
   if (!a || a.type !== 'Character') return;
@@ -1897,6 +1910,11 @@ function openLinkPanel(a, textured) {
   $('linkCount').textContent = link.b ? '2 人' : '1 人';
   applyLinkPlace();
   if (!wasActive) { link.time = 0; link.playing = true; }
+  syncLinkDock();
+  if (!link.dockRO && window.ResizeObserver) {
+    link.dockRO = new ResizeObserver(() => syncLinkDock());
+    link.dockRO.observe($('linkPanel'));
+  }
   linkReload();
 }
 async function linkSearchChars(q) {
