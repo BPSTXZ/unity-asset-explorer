@@ -630,7 +630,9 @@ def api_assets(type: str | None = None, search: str = "", offset: int = 0, limit
     if search:
         s = search.lower()
         items = [a for a in items if s in a["name"].lower() or s in a["container"].lower()]
-    return {"total": len(items), "items": items[offset:offset + limit]}
+    page = items[offset:offset + limit]
+    _attach_zh(page, allow_online=False)   # 列表只走离线词典，保证翻页不卡
+    return {"total": len(items), "items": page}
 
 
 # ---------- CG 画廊（大图候选，复用元数据，无需解码） ----------
@@ -672,8 +674,9 @@ def api_gallery(min_side: int = 400, search: str = "", offset: int = 0, limit: i
             continue
         cands.append((w * h, a))
     cands.sort(key=lambda x: -x[0])  # 面积降序：大幅 CG 优先
-    return {"total": len(cands), "cg_available": cg_available,
-            "items": [a for _, a in cands[offset:offset + limit]]}
+    page = [a for _, a in cands[offset:offset + limit]]
+    _attach_zh(page, allow_online=False)
+    return {"total": len(cands), "cg_available": cg_available, "items": page}
 
 
 # ---------- 收藏 ----------
@@ -692,6 +695,7 @@ class FavKeyReq(BaseModel):
 def api_favorites():
     with _fav_lock:
         items = _resolve_favorites()
+    _attach_zh(items, allow_online=False)
     return {"total": len(items), "items": items}
 
 
@@ -837,6 +841,15 @@ def _resolve_link_favs(project_dir: str = "") -> list[dict]:
 def api_link_favs():
     with _link_fav_lock:
         items = _resolve_link_favs()
+    # 角色名 / 动画名也带中文释义，前端直接展示
+    names = []
+    for it in items:
+        names += [it.get("a_name") or "", it.get("a_clip_name") or "",
+                  it.get("b_name") or "", it.get("b_clip_name") or ""]
+    zh = _name_zh([n for n in names if n], allow_online=False)
+    for it in items:
+        it["zh"] = {k: zh.get(k, "") for k in
+                    [it.get("a_name"), it.get("a_clip_name"), it.get("b_name"), it.get("b_clip_name")] if k}
     return {"total": len(items), "items": items}
 
 
@@ -1317,23 +1330,30 @@ _clip_jobs: dict[int, ClipMatchJob] = {}
 
 
 _name_zh_miss: set[str] = set()   # 本进程内确定翻不出来的名字，避免每次打开面板都重试在线翻译
+_zh_memo: dict[str, str] = {}     # 已算过的名字，列表翻页时不重复拆词
 
 
-def _name_zh(names: list[str]) -> dict[str, str]:
-    """批量给资源名（部件 / 材质 / 贴图）出中文释义。
+def _name_zh(names: list[str], allow_online: bool = True) -> dict[str, str]:
+    """批量给资源名出中文释义（部件 / 材质 / 贴图 / 动画 / 音频 / 场景 / UI…）。
 
-    先用 glossary 的离线词典拆词翻译（拼音 qunzi、英文 Skirt 都认）；
-    仍有未命中的，用项目已有的在线翻译接口兜底（未配置就跳过，不阻塞）。
+    先用 glossary 的离线词典拆词翻译（拼音 qunzi、英文 Skirt、动作 HugLoop 都认）；
+    `allow_online=False` 时只用离线词典（列表页、上千条 clip 时避免烧翻译额度），
+    其余场景仍有未命中的再走项目已有的在线翻译兜底（未配置就跳过，不阻塞）。
     """
     out: dict[str, str] = {}
     todo: list[str] = []
     for n in names:
         if not n:
             continue
+        hit = _zh_memo.get(n)
+        if hit is not None:
+            if hit:
+                out[n] = hit
+            continue
         zh = glossary.explain_asset(n)["zh"]
         if zh:
             out[n] = zh
-        elif n not in _name_zh_miss and n not in todo:
+        elif allow_online and n not in _name_zh_miss and n not in todo:
             todo.append(n)
     if todo:
         try:
@@ -1347,15 +1367,30 @@ def _name_zh(names: list[str]) -> dict[str, str]:
         except Exception:
             # 未配置 / 额度用尽 / 断网：静默降级，只保留离线结果
             _name_zh_miss.update(todo)
+    if len(_zh_memo) > 60000:
+        _zh_memo.clear()
+    _zh_memo.update(out)
     return out
 
 
-def _attach_zh(items: list[dict], key: str = "name", field: str = "zh"):
+def _attach_zh(items: list[dict], key: str = "name", field: str = "zh", allow_online: bool = True):
     """把中文释义写回条目（就地），一起翻译减少请求次数。"""
-    zh = _name_zh([it.get(key, "") for it in items])
+    zh = _name_zh([it.get(key, "") for it in items], allow_online=allow_online)
     for it in items:
         it[field] = zh.get(it.get(key, ""), "")
     return items
+
+
+class ZhReq(BaseModel):
+    names: list[str] = []
+    online: bool = False
+
+
+@app.post("/api/zh")
+def api_zh(req: ZhReq):
+    """任意资源名批量 → 中文释义（前端缓存，按需补齐）。"""
+    names = [n for n in (req.names or []) if n][:800]
+    return {"zh": _name_zh(names, allow_online=req.online)}
 
 
 @app.get("/api/character_parts/{aid}")
@@ -1400,6 +1435,7 @@ def api_character_clips(aid: int, refresh: bool = False):
             cached = None
         if cached is not None:
             res = _resolve_clips(cached)
+            _attach_zh(res, allow_online=False)   # 动画名中文释义（Hug → 拥抱）
             return {"state": "done", "done": 0, "total": 0, "count": len(res),
                     "error": None, "results": res, "cached": True}
     job = _clip_jobs.get(aid)
@@ -1407,7 +1443,10 @@ def api_character_clips(aid: int, refresh: bool = False):
         crc = character_bone_crc(reader)
         job = ClipMatchJob(crc, _creature_dir(meta["file_path"]), ckey)
         _clip_jobs[aid] = job
-    return job.status()
+    st = job.status()
+    if st.get("state") == "done" and st.get("results"):
+        _attach_zh(st["results"], allow_online=False)
+    return st
 
 
 class BindReq(BaseModel):
@@ -1420,7 +1459,9 @@ def api_character_binds(aid: int):
     meta, _ = _get_reader(aid)
     with _binds_lock:
         entries = list(_binds.get(_asset_key(meta), []))
-    return {"binds": _resolve_clips(entries)}
+    res = _resolve_clips(entries)
+    _attach_zh(res, allow_online=False)
+    return {"binds": res}
 
 
 @app.post("/api/character_binds/{aid}")
@@ -1437,7 +1478,9 @@ def api_character_bind(aid: int, req: BindReq):
             lst.append({"key": ek, "name": cmeta["name"], "file": cmeta["file"]})
         _save_binds()
         entries = list(lst)
-    return {"binds": _resolve_clips(entries)}
+    res = _resolve_clips(entries)
+    _attach_zh(res, allow_online=False)
+    return {"binds": res}
 
 
 def _model_bytes(glb: bytes, fmt: str, subdiv: int = 0, smooth: bool = True,

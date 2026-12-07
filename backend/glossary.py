@@ -392,7 +392,7 @@ def _words(name: str) -> list[str]:
     n = n.lstrip("_")
     n = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", n)
     n = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", n)
-    return [p.lower() for p in re.split(r"[_\s]+", n) if p]
+    return [p.lower() for p in re.split(r"[_\s\-.]+", n) if p]
 
 
 def _leaf(path: str) -> str:
@@ -741,6 +741,86 @@ NAME_TERMS = {
     "simple": "简版", "basic": "基础", "default": "默认", "old": "旧",
     "long": "长", "short": "短", "big": "大", "small": "小", "thin": "薄", "thick": "厚",
     "wet": "湿身", "nude": "裸", "sexy": "性感", "dec": "装饰", "deco": "装饰",
+    # 尺寸档位 / 画质资源（HDRP、后处理、噪声贴图等常见命名）
+    "medium": "中等", "large": "大", "mediumhigh": "中高", "extralarge": "超大",
+    "gradient": "渐变", "gradation": "渐变", "ramp": "渐变条", "curve": "曲线",
+    "ranking": "排序", "ranked": "排序", "scramble": "加扰", "scrambled": "加扰",
+    "scrambling": "加扰", "owen": "欧文", "sobol": "索博尔", "halton": "霍尔顿",
+    "spp": "采样", "sample": "采样", "samples": "采样", "viewer": "查看器",
+    "profile": "配置", "lookup": "查找", "depth": "深度",
+    "exposure": "曝光", "bloom": "泛光", "vignette": "暗角", "tonemap": "色调映射",
+    "antialias": "抗锯齿", "anti": "抗", "alias": "锯齿", "quality": "画质",
+    "checker": "棋盘格", "checkerboard": "棋盘格", "sprite": "精灵图", "sprites": "精灵图",
+    "word": "文字", "words": "文字", "traditional": "繁体", "simplified": "简体",
+    # ---- 动画 / 动作（通用动词表，跨游戏适用）----
+    "idle": "待机", "stand": "站立", "sit": "坐下", "lay": "躺下", "lie": "躺下",
+    "sleep": "睡觉", "wake": "醒来", "walk": "行走", "run": "奔跑", "jog": "慢跑",
+    "sprint": "冲刺", "step": "步伐", "move": "移动", "turn": "转身", "jump": "跳跃",
+    "fall": "跌倒", "land": "落地", "crouch": "蹲下", "dodge": "闪避", "roll": "翻滚",
+    "attack": "攻击", "hit": "受击", "hurt": "受伤", "damage": "伤害", "die": "死亡",
+    "death": "死亡", "dead": "死亡", "revive": "复活", "cast": "施法", "skill": "技能",
+    "spell": "法术", "combo": "连击", "block": "格挡", "parry": "招架", "aim": "瞄准",
+    "shoot": "射击", "throw": "投掷", "reload": "装弹", "equip": "装备", "unequip": "卸下",
+    "wave": "挥手", "clap": "鼓掌", "dance": "舞蹈", "hug": "拥抱", "embrace": "拥抱",
+    "kiss": "亲吻", "lick": "舔", "suck": "吸吮", "rub": "摩擦", "ride": "骑乘",
+    "talk": "交谈", "speak": "说话", "say": "说话", "listen": "倾听", "shout": "呼喊",
+    "laugh": "笑", "cry": "哭", "smile": "微笑", "angry": "生气", "sad": "难过",
+    "happy": "开心", "love": "爱意", "shy": "害羞", "tease": "挑逗", "touch": "触摸",
+    "caress": "抚摸", "strip": "脱衣", "dress": "穿衣", "undress": "脱衣", "wear": "穿上",
+    "enter": "进入", "exit": "离开", "start": "开始", "begin": "开始", "end": "结束",
+    "finish": "结束", "loop": "循环", "once": "单次", "hold": "保持", "pose": "姿势",
+    "open": "打开", "close": "关闭", "up": "上", "down": "下", "left": "左", "right": "右",
+    "fast": "快速", "quick": "快速", "slow": "缓慢", "normal": "普通", "add": "附加",
+    "layer": "叠加", "blend": "混合", "transition": "过渡", "motion": "动作",
+    "idleloop": "待机循环", "walkloop": "行走循环", "runloop": "奔跑循环",
+    "expression": "表情", "emote": "表情", "gesture": "手势", "footstep": "脚步",
+    "breathing": "呼吸", "heartbeat": "心跳", "main": "主",
+    # 常见介词 / 方位词（动画名里很常见，如 Over_In_Loop）
+    "in": "进入", "out": "离开", "over": "结束", "under": "下方", "on": "开启",
+    "off": "关闭", "to": "至", "from": "自", "with": "与", "and": "和",
+    # 常见拼写偏差
+    "scence": "场景", "sence": "场景", "terrian": "地形", "charater": "角色",
+    "aniamtion": "动画", "animtion": "动画", "textrue": "贴图", "mateiral": "材质",
+    # ---- 音频 ----
+    "bgm": "背景音乐", "music": "音乐", "song": "歌曲", "sfx": "音效", "se": "音效",
+    "sound": "声音", "audio": "音频", "voice": "语音", "cv": "配音", "vocal": "人声",
+    "ambient": "环境音", "ambience": "环境音", "breath": "呼吸", "gasp": "喘息",
+    "sigh": "叹息", "moan": "呻吟", "pant": "喘息", "groan": "呻吟", "whisper": "低语",
+    # ---- 场景 / 环境 ----
+    "scene": "场景", "level": "关卡", "map": "地图", "terrain": "地形", "ground": "地面",
+    "floor": "地板", "wall": "墙", "ceiling": "天花板", "door": "门", "window": "窗户",
+    "house": "房屋", "building": "建筑", "room": "房间", "bed": "床", "chair": "椅子",
+    "table": "桌子", "desk": "书桌", "sofa": "沙发", "mirror": "镜子", "lamp": "灯",
+    "light": "灯光", "sun": "太阳", "moon": "月亮", "sky": "天空", "skybox": "天空盒",
+    "cloud": "云", "tree": "树", "grass": "草", "flower": "花", "rock": "石头",
+    "stone": "石头", "water": "水", "river": "河", "sea": "海", "ocean": "海",
+    "sand": "沙", "snow": "雪", "rain": "雨", "wind": "风", "fire": "火", "smoke": "烟",
+    "dust": "尘土", "plant": "植物", "leaf": "叶子", "wood": "木头", "stairs": "楼梯",
+    "bridge": "桥", "road": "道路", "path": "小径", "garden": "庭院", "pool": "水池",
+    # ---- 特效 ----
+    "fx": "特效", "effect": "特效", "particle": "粒子", "trail": "拖尾", "glow": "光晕",
+    "flash": "闪光", "spark": "火花", "explosion": "爆炸", "magic": "魔法", "aura": "光环",
+    "shadow": "阴影", "beam": "光束", "smoke2": "烟雾",
+    # ---- UI ----
+    "ui": "界面", "icon": "图标", "button": "按钮", "btn": "按钮", "panel": "面板",
+    "frame": "边框", "bar": "条", "slider": "滑块", "toggle": "开关", "menu": "菜单",
+    "hud": "抬头显示", "font": "字体", "sprite": "精灵图", "atlas": "图集",
+    "background": "背景", "bg": "背景", "logo": "标志", "cursor": "光标",
+    # ---- 玩法 / 内容 ----
+    "item": "物品", "armor": "护甲", "potion": "药水", "coin": "金币",
+    "gem": "宝石", "chest": "宝箱", "quest": "任务",
+    "mission": "任务", "dialog": "对话", "dialogue": "对话", "story": "剧情",
+    "tip": "提示", "tutorial": "教程", "enemy": "敌人", "boss": "首领", "player": "玩家",
+    "hero": "英雄", "girl": "女孩", "boy": "男孩", "woman": "女人", "man": "男人",
+    "female": "女性", "male": "男性", "character": "角色", "char": "角色",
+    "model": "模型", "animation": "动画", "clip": "片段",
+    # ---- 着色器 / 渲染 ----
+    "shader": "着色器", "lit": "光照", "unlit": "无光照", "transparent": "透明",
+    "opaque": "不透明", "outline": "描边", "rim": "边缘光", "toon": "卡通",
+    "matcap": "材质球贴图",
+    # ---- 画质 / 规格 ----
+    "low": "低", "high": "高", "mid": "中", "ultra": "极高", "quality": "画质",
+    "mobile": "移动端", "pc": "电脑端",
 }
 
 # 拼音（多为小写无音调）：qunzi / shenti / shipin 这类名字按中文表意
@@ -764,6 +844,48 @@ NAME_PINYIN = {
     "wudao": "舞蹈", "shencai": "身材", "biaoqing": "表情", "hudun": "护盾",
     "kouqiang": "口腔", "yachi": "牙齿", "shetou": "舌头", "xie": "鞋", "dandu": "吊带",
     "shuiche": "水车", "yundong": "运动", "zhuangbei": "装备", "wupin": "物品",
+    # ---- 动画 / 动作 ----
+    "dongzuo": "动作", "donghua": "动画", "tiaowu": "舞蹈",
+    "zou": "行走", "zoulu": "走路", "pao": "奔跑", "benpao": "奔跑", "tiao": "跳跃",
+    "zhan": "站立", "zhanli": "站立", "zuo": "坐下", "tang": "躺下", "shuijiao": "睡觉",
+    "da": "打", "gongji": "攻击", "jineng": "技能", "shifa": "施法",
+    "yongbao": "拥抱", "qinwen": "亲吻", "shuohua": "说话", "duihua": "对话",
+    "xiao": "笑", "ku": "哭", "shengqi": "生气", "nanguo": "难过", "kaixin": "开心",
+    "haixiu": "害羞", "tiaodou": "挑逗", "fumo": "抚摸", "chumo": "触摸",
+    "tuoyi": "脱衣", "chuanyi": "穿衣", "jinru": "进入", "likai": "离开",
+    "kaishi": "开始", "jieshu": "结束", "xunhuan": "循环", "danci": "单次",
+    "baochi": "保持", "dakai": "打开", "guanbi": "关闭", "zhuanshen": "转身",
+    "kuaisu": "快速", "huancai": "缓慢", "putong": "普通", "zishi": "姿势",
+    "luoti": "裸体", "quanluo": "全裸", "banluo": "半裸", "chiluo": "裸露",
+    "tangxia": "躺下", "tangzhe": "躺着", "wo": "卧", "wozhe": "卧姿", "gui": "跪",
+    "guizhe": "跪姿", "pa": "趴", "pazhe": "趴着", "zhanqi": "站起", "zuoxia": "坐下",
+    "qianjin": "前进", "houtui": "后退", "yidong": "移动", "zhuandong": "转动",
+    "taiqi": "抬起", "fangxia": "放下", "jubei": "举杯",
+    "nan": "男", "nv": "女", "xingbie": "性别",
+    "zhujue": "主角", "nanzhujue": "男主角", "nvzhujue": "女主角",
+    "wunv": "舞女", "nvwang": "女王", "qinshi": "琴师", "shinv": "侍女",
+    "nanxing": "男性", "nvxing": "女性", "renlei": "人类",
+    # ---- 音频 ----
+    "yinyue": "音乐", "yinxiao": "音效", "shengyin": "声音", "peiyin": "配音",
+    "huxi": "呼吸", "chuancqi": "喘息",
+    # ---- 场景 / 环境 ----
+    "changjing": "场景", "guanqia": "关卡", "ditu": "地图", "dixing": "地形",
+    "dimian": "地面", "diban": "地板", "qiang": "墙", "men": "门", "chuanghu": "窗户",
+    "fangzi": "房子", "jianzhu": "建筑", "fangjian": "房间", "chuang": "床",
+    "yizi": "椅子", "zhuozi": "桌子", "shafa": "沙发", "jingzi": "镜子",
+    "dengguang": "灯光", "deng": "灯", "taiyang": "太阳", "yueliang": "月亮",
+    "tiankong": "天空", "yun": "云", "shu": "树", "cao": "草", "hua": "花",
+    "shitou": "石头", "shui": "水", "he": "河", "hai": "海", "xue": "雪",
+    "yu": "雨", "feng": "风", "huo": "火", "yan": "烟", "shafa": "沙发",
+    # ---- 特效 / UI ----
+    "texiao": "特效", "lizi": "粒子", "guangyun": "光晕", "shanshuo": "闪光",
+    "baozha": "爆炸", "mofa": "魔法", "yinying": "阴影",
+    "jiemian": "界面", "tubiao": "图标", "anniu": "按钮", "mianban": "面板",
+    "caidan": "菜单", "ziti": "字体", "beijing": "背景",
+    # ---- 玩法 / 内容 ----
+    "yaoshui": "药水", "jinbi": "金币", "baoshi": "宝石", "yaoshi": "钥匙",
+    "baoxiang": "宝箱", "renwu": "任务", "juqing": "剧情", "tishi": "提示",
+    "juese": "角色", "moxing": "模型", "pianduan": "片段",
 }
 
 NAME_NOISE = {
@@ -803,6 +925,8 @@ def _name_tokens(name: str) -> list:
         t = re.sub(r"^\d+", "", t)
         if not t or t in NAME_NOISE:
             continue
+        if len(t) == 1 and t.isalpha():   # C_Hero_7 这类前缀字母，无实义
+            continue
         out.append(t)
     return out
 
@@ -819,17 +943,26 @@ def _term_zh(w: str) -> str:
     return ""
 
 
+_EXPLAIN_CACHE: dict = {}
+
+
 def explain_asset(name: str) -> dict:
-    """资源名（部件 / 材质 / 贴图）→ 中文释义：{name, zh, exact}。
+    """资源名（部件 / 材质 / 贴图 / 动画 / 音频 / 场景 / UI…）→ 中文释义：{name, zh, exact}。
 
     逐词查表后拼成短语（颜色词前置，如 Hair_White → 白色头发）；
     拼音名（qunzi）和英文名（Skirt）都能识别，缩略词 / 项目私有词会被跳过。
+    结果按原名缓存，批量列表（几百上千条）不重复拆词。
     """
     raw = (name or "").strip()
+    hit = _EXPLAIN_CACHE.get(raw)
+    if hit is not None:
+        return hit
     if not raw:
         return {"name": "", "zh": "", "exact": False}
     if re.search(r"[\u4e00-\u9fff]", raw):
-        return {"name": raw, "zh": raw, "exact": True}
+        res = {"name": raw, "zh": raw, "exact": True}
+        _EXPLAIN_CACHE[raw] = res
+        return res
     colors, parts = [], []
     for t in _name_tokens(raw):
         zh = _term_zh(t)
@@ -843,12 +976,21 @@ def explain_asset(name: str) -> dict:
     zh = "".join(colors + parts)
     # 词序 / 冗余修正：贴图+底色 → 底色贴图；「头发发饰」只留发饰；裸法线补全为法线贴图
     zh = zh.replace("贴图底色", "底色贴图").replace("头发发饰", "发饰")
+    zh = zh.replace("灯光饼干", "灯光遮罩").replace("饼干灯光", "灯光遮罩")
+    if zh.endswith("主") and len(zh) > 1:   # bgm_main → 主背景音乐
+        zh = "主" + zh[:-1]
+    for act in ("行走", "奔跑", "待机", "移动", "攻击", "跳跃"):
+        zh = zh.replace(act + "快速", "快速" + act).replace(act + "缓慢", "缓慢" + act)
     for suf, full in (("法线", "法线贴图"), ("遮罩", "遮罩贴图"), ("高光", "高光贴图")):
         if zh.endswith(suf):
             zh += "贴图"
     if len(zh) > 24:
         zh = zh[:24]
-    return {"name": raw, "zh": zh, "exact": bool(zh)}
+    res = {"name": raw, "zh": zh, "exact": bool(zh)}
+    if len(_EXPLAIN_CACHE) > 30000:
+        _EXPLAIN_CACHE.clear()
+    _EXPLAIN_CACHE[raw] = res
+    return res
 
 
 def priority_concept(path: str, ftype: str = "") -> str | None:

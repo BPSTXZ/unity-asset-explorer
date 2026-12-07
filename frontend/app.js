@@ -111,6 +111,53 @@ async function api(path, opts) {
 }
 const postJson = (path, body) =>
   api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+
+// ---- 资源名中文释义（与后端 glossary 同一套规则，客户端做缓存）----
+const zhCache = new Map();
+let zhTimer = null;
+const zhPending = new Set();
+function zhOf(name) { return zhCache.get(name) || ''; }
+function zhQueue(names) {
+  for (const n of names) if (n && !zhCache.has(n)) zhPending.add(n);
+  clearTimeout(zhTimer);
+  zhTimer = setTimeout(flushZh, 60);
+}
+async function flushZh() {
+  const batch = [...zhPending].slice(0, 800);
+  if (!batch.length) return;
+  batch.forEach(n => zhPending.delete(n));
+  try {
+    const d = await (await postJson('/api/zh', { names: batch, online: false })).json();
+    for (const [n, v] of Object.entries(d.zh || {})) zhCache.set(n, v || '');
+  } catch {
+    batch.forEach(n => zhCache.set(n, ''));
+    return;
+  }
+  if (zhPending.size) flushZh();
+  zhRefreshHooks.forEach(fn => { try { fn(); } catch {} });
+}
+const zhRefreshHooks = [];
+// 有中文释义时按「中文（原名）」展示，便于同时看懂和对照
+function zhLabel(name, zh) {
+  const z = zh || zhOf(name);
+  return z && z !== name ? `${z}（${name}）` : name;
+}
+// 释义异步到达后，把已渲染的联动/收藏标签补上中文
+zhRefreshHooks.push(() => {
+  try {
+    if (link.active) {
+      if (link.aClipName) {
+        $('linkAClip').textContent = zhLabel(link.aClipName);
+        $('linkAClip').title = zhLabel(link.aClipName);
+      }
+      if (link.bClipName) {
+        $('linkBClip').textContent = zhLabel(link.bClipName);
+        $('linkBClip').title = zhLabel(link.bClipName);
+      }
+    }
+    if (link.favs?.length && !$('linkFavBox').classList.contains('hidden')) renderLinkFavs();
+  } catch {}
+});
 function fmtSize(n) {
   if (n > 1048576) return (n / 1048576).toFixed(1) + ' MB';
   if (n > 1024) return (n / 1024).toFixed(1) + ' KB';
@@ -454,15 +501,19 @@ bindSort('thSize', 'size');
 function buildRow(a) {
   const tr = document.createElement('tr');
   tr.dataset.id = a.id;
+  tr.dataset.name = a.name;
   if (state.current?.id === a.id) { tr.classList.add('selected'); selRow = tr; }
   const fav = state.favIds.has(a.id);
   const thumb = (state.thumbs && IMAGE_TYPES.includes(a.type))
     ? `<img class="thumb" loading="lazy" decoding="async" alt="" src="/api/thumbnail/${a.id}" onerror="this.remove()">`
     : '';
+  const zname = a.zh || zhOf(a.name);
   const nameInner = a.alias
     ? `<div class="fav-name-cell"><span>${esc(a.alias)}</span><span class="orig">${esc(a.name)}</span></div>`
     : `<span class="name-text">${esc(a.name)}</span>`;
-  const nameCell = `<td class="name" title="${esc(a.name)}"><div class="name-wrap">${nameInner}${thumb}</div></td>`;
+  const zhLine = (zname && zname !== a.name && !a.alias)
+    ? `<div class="name-zh">${esc(zname)}</div>` : '';
+  const nameCell = `<td class="name" title="${esc(a.name)}${zname && zname !== a.name ? ' · ' + esc(zname) : ''}"><div class="name-wrap">${nameInner}${thumb}</div>${zhLine}</td>`;
   tr.innerHTML = `
     <td class="col-check"><input type="checkbox" ${state.selected.has(a.id) ? 'checked' : ''}></td>
     <td class="col-fav"><button class="fav-star ${fav ? 'on' : ''}" title="${fav ? '取消收藏' : '收藏'}">${fav ? '★' : '☆'}</button></td>
@@ -522,6 +573,20 @@ document.addEventListener('keydown', (e) => {
   e.preventDefault();
   navigateList(e.key === 'ArrowDown' ? 1 : -1);
 });
+function fillZhCells() {
+  for (const tr of document.querySelectorAll('#assetTbody tr[data-name]')) {
+    if (tr.querySelector('.name-zh')) continue;
+    const name = tr.dataset.name;
+    const z = zhOf(name);
+    const td = tr.querySelector('td.name');
+    if (!td || !z || z === name || td.querySelector('.fav-name-cell')) continue;
+    const d = document.createElement('div');
+    d.className = 'name-zh';
+    d.textContent = z;
+    td.appendChild(d);
+  }
+}
+zhRefreshHooks.push(fillZhCells);
 function renderTable() {
   const tb = $('assetTbody');
   const wrap = $('assetTableWrap');
@@ -543,6 +608,7 @@ function renderTable() {
   const frag = document.createDocumentFragment();
   for (const a of items) frag.appendChild(buildRow(a));
   tb.appendChild(frag);
+  zhQueue(items.map(a => a.name));
   wrap.scrollTop = scroll;
   $('checkAll').checked = items.every(a => state.selected.has(a.id));
 }
@@ -1639,25 +1705,27 @@ function renderAnimList() {
   const frag = document.createDocumentFragment();
   const mk = (c, bound) => {
     const div = document.createElement('div');
+    const czh = c.zh && c.zh !== c.name ? `<i class="nm-zh">${esc(c.zh)}</i>` : '';
     div.className = 'item' + (c.id === anim.clipId ? ' active' : '') + (bound ? ' bound' : '');
-    div.innerHTML = `<span class="nm">${bound ? '<span class="boost">绑</span> ' : (c.boost ? '<span class="boost">★</span> ' : '')}${esc(c.name)}</span>` +
+    div.innerHTML = `<span class="nm">${bound ? '<span class="boost">绑</span> ' : (c.boost ? '<span class="boost">★</span> ' : '')}${esc(c.name)}${czh}</span>` +
       `<span class="meta">${c.duration ? c.duration.toFixed(2) + 's · ' : ''}${esc(c.file || '')}</span>` +
       `<button class="bind-toggle${bound ? ' on' : ''}" title="${bound ? '取消绑定' : '绑定到角色'}">${bound ? '解绑' : '绑定'}</button>`;
-    div.onclick = () => loadClip(c.id, c.name);
+    div.onclick = () => loadClip(c.id, c.name, c.zh);
     div.querySelector('.bind-toggle').onclick = (ev) => { ev.stopPropagation(); bindClip(c.id, bound); };
     return div;
   };
   const sec = (t) => { const h = document.createElement('div'); h.className = 'anim-sec'; h.textContent = t; return h; };
+  const hit = (c) => !q || c.name.toLowerCase().includes(q) || (c.zh || '').includes(q);
   if (anim.mode === 'manual') {
-    const binds = anim.binds.filter(c => !q || c.name.toLowerCase().includes(q));
+    const binds = anim.binds.filter(hit);
     const boundIds = new Set(anim.binds.map(b => b.id));
-    const rest = anim.manual.filter(c => !boundIds.has(c.id) && (!q || c.name.toLowerCase().includes(q))).slice(0, 200);
+    const rest = anim.manual.filter(c => !boundIds.has(c.id) && hit(c)).slice(0, 200);
     if (!binds.length && !rest.length) { box.innerHTML = '<div class="empty">无动画</div>'; return; }
     if (binds.length) { frag.appendChild(sec(`已绑定 (${binds.length})`)); binds.forEach(c => frag.appendChild(mk(c, true))); }
     frag.appendChild(sec(q ? `搜索全部动画 (${rest.length})` : '全部动画（点击播放并绑定）'));
     rest.forEach(c => frag.appendChild(mk(c, false)));
   } else {
-    const all = anim.clips.filter(c => !q || c.name.toLowerCase().includes(q));
+    const all = anim.clips.filter(hit);
     const boundIds = new Set(anim.binds.map(b => b.id));
     const boundItems = all.filter(c => boundIds.has(c.id));
     const rest = all.filter(c => !boundIds.has(c.id)).slice(0, 300);
@@ -1711,7 +1779,7 @@ async function bindClip(id, remove = false) {
   }
   if (anim.active) renderAnimList();
 }
-async function loadClip(id, name) {
+async function loadClip(id, name, zhName) {
   const token = ++previewToken;
   $('animDropdown').classList.add('hidden');
   $('animClipBtn').textContent = '加载中…';
@@ -1726,7 +1794,9 @@ async function loadClip(id, name) {
     v.frame(gltf.scene);
     v.applyWireframe();
     anim.clipId = id; anim.clipName = name;
-    $('animClipBtn').textContent = name + ' ▾';
+    const btnZh = zhName || zhOf(name);
+    $('animClipBtn').textContent = (btnZh && btnZh !== name ? `${btnZh}（${name}）` : name) + ' ▾';
+    $('animClipBtn').title = btnZh && btnZh !== name ? `${btnZh}（${name}）` : name;
     if (gltf.animations.length) {
       v.mixer = new THREE.AnimationMixer(gltf.scene);
       const action = v.mixer.clipAction(gltf.animations[0]);
@@ -1897,16 +1967,18 @@ function openLinkPanel(a, textured) {
       const binds = d.binds || [];
       if (!binds.length || !link.active || link.a?.id !== a.id || link.aClip) return;
       link.aClip = binds[0].id; link.aClipName = binds[0].name;
-      $('linkAClip').textContent = link.aClipName;
+      $('linkAClip').textContent = zhLabel(link.aClipName);
       $('linkAClip').classList.add('on');
+      $('linkAClip').title = zhLabel(link.aClipName);
       linkReload();
     }).catch(() => {});
   }
   $('linkPanel').classList.remove('hidden');
   $('linkAName').textContent = link.a.name;
-  $('linkAClip').textContent = link.aClipName || '未选动画';
+  $('linkAClip').textContent = link.aClipName ? zhLabel(link.aClipName) : '未选动画';
   $('linkAClip').classList.toggle('on', !!link.aClip);
-  $('linkBClip').textContent = link.bClipName || '—';
+  $('linkAClip').title = link.aClipName ? zhLabel(link.aClipName) : '';
+  $('linkBClip').textContent = link.bClipName ? zhLabel(link.bClipName) : '—';
   $('linkBClip').classList.toggle('on', !!link.bClip);
   $('linkBName').textContent = link.b?.name || '未选搭档';
   $('linkBName').title = link.b?.name || '';
@@ -1940,7 +2012,8 @@ async function linkSearchChars(q) {
     if (it.id === link.a?.id) continue;
     const div = document.createElement('div');
     div.className = 'item';
-    div.innerHTML = `<span>${esc(it.name)}</span><span class="meta">${fmtSize(it.size)}</span>`;
+    const izh = it.zh && it.zh !== it.name ? `<i class="nm-zh">${esc(it.zh)}</i>` : '';
+    div.innerHTML = `<span>${esc(it.name)}${izh}</span><span class="meta">${fmtSize(it.size)}</span>`;
     div.onclick = () => selectLinkPartner(it);
     frag.appendChild(div);
   }
@@ -1959,18 +2032,19 @@ async function selectLinkPartner(it) {
   $('linkCount').textContent = '2 人';
   $('linkCharList').classList.add('hidden');
   // 默认取该角色已绑定的第一条动画；没有绑定就自动匹配一条兼容的，否则 B 根本不会加载
-  let cid = null, cname = '';
+  let cid = null, cname = '', czh = '';
   try {
     const r = await (await api(`/api/character_binds/${it.id}`)).json();
     const b = (r.binds || [])[0];
-    if (b) { cid = b.id; cname = b.name; }
+    if (b) { cid = b.id; cname = b.name; czh = b.zh || ''; }
   } catch {}
   if (seq !== link.loadSeq || !link.active) return;
   if (cid) {
     link.bClip = cid; link.bClipName = cname;
-    $('linkBClip').textContent = cname;
+    if (!czh) zhQueue([cname]);
+    $('linkBClip').textContent = zhLabel(cname, czh);
     $('linkBClip').classList.add('on');
-    $('linkBClip').title = '';
+    $('linkBClip').title = zhLabel(cname);
   } else {
     // 没绑定动画：先静态把人摆上来，动画交给「选动画 / 自动匹配兼容」
     link.bClip = null; link.bClipName = '';
@@ -2050,7 +2124,10 @@ async function loadLinkMatched() {
     }
     const res = st.results || [];
     link.clipCache[rec.id] = { ...(link.clipCache[rec.id] || {}), matched: res };
-    $('linkClipTarget').textContent = `为 ${rec.name} 选择动画 · 兼容列表（${res.length}）`;
+    const curClip = side === 'a' ? link.aClip : link.bClip;
+    const inList = curClip != null && res.some(c => String(c.id) === String(curClip));
+    $('linkClipTarget').textContent = `为 ${rec.name} 选择动画 · 兼容列表（${res.length}${res.length > 300 ? '，显示前 300' : ''}）` +
+      (inList ? '' : ' · 当前动画不在兼容列表内');
     renderLinkClips(res.slice(0, 300), true);
   };
   tick();
@@ -2066,12 +2143,21 @@ function renderLinkClips(items, matched = false) {
     const div = document.createElement('div');
     const on = curClip !== null && curClip !== undefined && String(c.id) === String(curClip);
     div.className = 'item' + (on ? ' on' : '');
-    div.innerHTML = `<span class="nm">${c.boost ? '<span class="boost">★</span> ' : ''}${esc(c.name)}</span>` +
+    const czh = c.zh && c.zh !== c.name ? `<i class="nm-zh">${esc(c.zh)}</i>` : '';
+    div.innerHTML = `<span class="nm">${c.boost ? '<span class="boost">★</span> ' : ''}${esc(c.name)}${czh}</span>` +
       (on ? '<span class="cur">当前</span>' : '') +
       `<span class="meta">${c.duration ? c.duration.toFixed(2) + 's' : ''}</span>`;
     div.onclick = () => {
-      if (link.pickSide === 'a') { link.aClip = c.id; link.aClipName = c.name; $('linkAClip').textContent = c.name; $('linkAClip').classList.add('on'); }
-      else { link.bClip = c.id; link.bClipName = c.name; $('linkBClip').textContent = c.name; $('linkBClip').classList.add('on'); $('linkBClip').title = ''; }
+      const label = zhLabel(c.name, c.zh);
+      if (link.pickSide === 'a') {
+        link.aClip = c.id; link.aClipName = c.name;
+        $('linkAClip').textContent = label; $('linkAClip').classList.add('on');
+        $('linkAClip').title = label;
+      } else {
+        link.bClip = c.id; link.bClipName = c.name;
+        $('linkBClip').textContent = label; $('linkBClip').classList.add('on');
+        $('linkBClip').title = label;
+      }
       $('linkClipBox').classList.add('hidden');
       linkReload();
     };
@@ -2193,14 +2279,24 @@ async function loadLinkFavs(open) {
     link.favs = d.items || [];
   } catch { link.favs = []; }
   $('linkFavCount').textContent = String(link.favs.length);
+  const nm = [];
+  for (const f of link.favs) {
+    if (f.a?.name) nm.push(f.a.name);
+    if (f.a?.clip_name) nm.push(f.a.clip_name);
+    if (f.b?.name) nm.push(f.b.name);
+    if (f.b?.clip_name) nm.push(f.b.clip_name);
+  }
+  if (nm.length) zhQueue(nm);
   renderLinkFavs();
   if (open) $('linkFavBox').classList.remove('hidden');
 }
 function favMetaText(f) {
   if (!f.ok || !f.a) return '当前项目里找不到这两个角色';
   const f1 = (n) => (Number(n) >= 0 ? '+' : '') + Number(n).toFixed(2);
-  const aTxt = `${f.a.name}${f.a.clip_name ? ' · ' + f.a.clip_name : ' · 未选动画'}`;
-  const bTxt = f.b ? `${f.b.name}${f.b.clip_name ? ' · ' + f.b.clip_name : ' · 未绑定动画'}` : '单人';
+  const zh = f.zh || {};
+  const nm = (n) => zhLabel(n, zh[n]);
+  const aTxt = `${nm(f.a.name)}${f.a.clip_name ? ' · ' + nm(f.a.clip_name) : ' · 未选动画'}`;
+  const bTxt = f.b ? `${nm(f.b.name)}${f.b.clip_name ? ' · ' + nm(f.b.clip_name) : ' · 未绑定动画'}` : '单人';
   return `${aTxt}  ｜  ${bTxt}  ｜  间距 ${Number(f.gap).toFixed(2)} 高 ${f1(f.lift)} 前 ${f1(f.fwd)} ${Number(f.rot)}°`;
 }
 function renderLinkFavs() {
@@ -2243,13 +2339,15 @@ function applyLinkFav(f) {
   $('linkFwd').value = link.place.fwd;
   $('linkRot').value = String(link.place.rot);
   $('linkAName').textContent = link.a.name;
-  $('linkAClip').textContent = link.aClipName || '未选动画（点「选动画」）';
+  $('linkAClip').textContent = link.aClipName ? zhLabel(link.aClipName, f.zh?.['a_clip_name']) : '未选动画（点「选动画」）';
   $('linkAClip').classList.toggle('on', !!link.aClip);
+  $('linkAClip').title = link.aClipName ? zhLabel(link.aClipName, f.zh?.['a_clip_name']) : '';
   $('linkBName').textContent = link.b?.name || '未选搭档';
   $('linkBName').title = link.b?.name || '';
   $('linkBPick').disabled = !link.b;
-  $('linkBClip').textContent = link.b ? (link.bClipName || '未绑定动画') : '—';
+  $('linkBClip').textContent = link.b ? (link.bClipName ? zhLabel(link.bClipName, f.zh?.['b_clip_name']) : '未绑定动画') : '—';
   $('linkBClip').classList.toggle('on', !!link.bClip);
+  $('linkBClip').title = link.bClipName ? zhLabel(link.bClipName, f.zh?.['b_clip_name']) : '';
   $('linkCount').textContent = link.b ? '2 人' : '1 人';
   $('linkFavBox').classList.add('hidden');
   applyLinkPlace();
@@ -2342,10 +2440,13 @@ async function showPreview(a) {
   if (a.id !== partsAid) $('partsPanel').classList.add('hidden');
   if (a.id !== matAid) $('matPanel').classList.add('hidden');
   $('previewTitle').textContent = `${a.name}（${zh(a.type)}）`;
+  const aZh = a.zh || zhOf(a.name);
   $('previewMeta').innerHTML =
+    (aZh && aZh !== a.name ? `<b class="meta-zh">${esc(aZh)}</b> · ` : '') +
     `<b>${zh(a.type)} ${a.type}</b> · ${fmtSize(a.size)} · 来源 ${a.file}` +
     (a.container ? `<br>容器：${a.container}` : '') +
     `<br>PathID：${a.path_id}` + (extraText(a) ? ` · ${extraText(a)}` : '');
+  if (!a.zh) zhQueue([a.name]);
   setPreviewActions(a);
   if (EDITABLE_TYPES.includes(a.type)) {
     const b = document.createElement('button');
@@ -2823,7 +2924,8 @@ function renderGalleryGrid() {
   gallery.items.forEach((a, i) => {
     const card = document.createElement('div');
     card.className = 'g-card';
-    card.innerHTML = `<div class="g-img"><img loading="lazy" decoding="async" alt="" src="/api/thumbnail/${a.id}" onerror="this.parentNode.classList.add('broken')"></div><div class="g-cap" title="${esc(a.name)}">${esc(a.name)}</div>`;
+    const gz = a.zh && a.zh !== a.name ? `<i class="g-zh">${esc(a.zh)}</i>` : '';
+    card.innerHTML = `<div class="g-img"><img loading="lazy" decoding="async" alt="" src="/api/thumbnail/${a.id}" onerror="this.parentNode.classList.add('broken')"></div><div class="g-cap" title="${esc(a.name)}${a.zh && a.zh !== a.name ? ' · ' + esc(a.zh) : ''}"><span class="g-nm">${esc(a.name)}</span>${gz}</div>`;
     card.onclick = () => openLightbox(i);
     frag.appendChild(card);
   });
@@ -3197,7 +3299,8 @@ function lbShow() {
   if (!a) return;
   gallery.zoom = 1; gallery.panX = 0; gallery.panY = 0;
   lbApply();
-  $('lbName').textContent = a.name;
+  $('lbName').textContent = zhLabel(a.name, a.zh);
+  $('lbName').title = a.name;
   $('lbCounter').textContent = `${gallery.lbIndex + 1} / ${gallery.items.length}`;
   $('lbImg').src = `/api/preview/${a.id}`;
 }
