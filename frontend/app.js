@@ -1985,10 +1985,29 @@ function linkPickClip(side) {
   const rec = side === 'a' ? link.a : link.b;
   if (!rec) return;
   $('linkClipBox').classList.remove('hidden');
-  $('linkClipTarget').textContent = `为 ${rec.name} 选择动画`;
   $('linkClipSearch').value = '';
-  $('linkClipList').innerHTML = '<div class="empty">加载中…</div>';
-  loadLinkClips('');
+  // 已有自动匹配结果就直接给兼容列表，省得再点一次「自动匹配兼容」
+  const cached = (link.clipCache[rec.id] || {}).matched;
+  if (cached && cached.length) {
+    const shown = cached.slice(0, 300);
+    const curClip = side === 'a' ? link.aClip : link.bClip;
+    const inList = curClip != null && cached.some(c => String(c.id) === String(curClip));
+    $('linkClipTarget').textContent = `为 ${rec.name} 选择动画 · 兼容列表（${cached.length}${cached.length > shown.length ? `，显示前 ${shown.length}` : ''}）` +
+      (inList ? '' : ' · 当前动画不在兼容列表内');
+    renderLinkClips(shown, true);
+  } else {
+    $('linkClipTarget').textContent = `为 ${rec.name} 选择动画`;
+    $('linkClipList').innerHTML = '<div class="empty">加载中…</div>';
+    loadLinkClips('');
+  }
+}
+function linkScrollToCurrent(side) {
+  const box = $('linkClipList');
+  const cur = box.querySelector('.item.on');
+  if (!cur) return;
+  // 只滚列表内部，避免整页跳动
+  const top = cur.offsetTop - box.offsetTop - box.clientHeight / 2 + cur.offsetHeight / 2;
+  box.scrollTop = Math.max(0, top);
 }
 async function loadLinkClips(q, matched = false) {
   const side = link.pickSide;
@@ -2031,29 +2050,35 @@ async function loadLinkMatched() {
     }
     const res = st.results || [];
     link.clipCache[rec.id] = { ...(link.clipCache[rec.id] || {}), matched: res };
-    renderLinkClips(res.slice(0, 120), true);
+    $('linkClipTarget').textContent = `为 ${rec.name} 选择动画 · 兼容列表（${res.length}）`;
+    renderLinkClips(res.slice(0, 300), true);
   };
   tick();
 }
 function renderLinkClips(items, matched = false) {
   const box = $('linkClipList');
   if (!items.length) { box.innerHTML = '<div class="empty">没有动画</div>'; return; }
+  const side = link.pickSide;
+  const curClip = side === 'a' ? link.aClip : link.bClip;
   box.innerHTML = '';
   const frag = document.createDocumentFragment();
   for (const c of items) {
     const div = document.createElement('div');
-    div.className = 'item';
+    const on = curClip !== null && curClip !== undefined && String(c.id) === String(curClip);
+    div.className = 'item' + (on ? ' on' : '');
     div.innerHTML = `<span class="nm">${c.boost ? '<span class="boost">★</span> ' : ''}${esc(c.name)}</span>` +
+      (on ? '<span class="cur">当前</span>' : '') +
       `<span class="meta">${c.duration ? c.duration.toFixed(2) + 's' : ''}</span>`;
     div.onclick = () => {
       if (link.pickSide === 'a') { link.aClip = c.id; link.aClipName = c.name; $('linkAClip').textContent = c.name; $('linkAClip').classList.add('on'); }
-      else { link.bClip = c.id; link.bClipName = c.name; $('linkBClip').textContent = c.name; $('linkBClip').classList.add('on'); }
+      else { link.bClip = c.id; link.bClipName = c.name; $('linkBClip').textContent = c.name; $('linkBClip').classList.add('on'); $('linkBClip').title = ''; }
       $('linkClipBox').classList.add('hidden');
       linkReload();
     };
     frag.appendChild(div);
   }
   box.appendChild(frag);
+  linkScrollToCurrent(side);
 }
 function linkUrl(side) {
   const rec = side === 'a' ? link.a : link.b;
@@ -2273,7 +2298,13 @@ $('linkSearch').oninput = () => {
 $('linkSearch').onfocus = () => linkSearchChars($('linkSearch').value.trim());
 $('linkAPick').onclick = () => linkPickClip('a');
 $('linkBPick').onclick = () => linkPickClip('b');
-$('linkClipSearch').oninput = () => loadLinkClips($('linkClipSearch').value.trim().toLowerCase());
+$('linkClipSearch').oninput = () => {
+  const q = $('linkClipSearch').value.trim();
+  if (!q) { linkPickClip(link.pickSide); return; }  // 清空搜索 → 回到默认列表（有兼容结果就是兼容列表）
+  const rec = link.pickSide === 'a' ? link.a : link.b;
+  if (rec) $('linkClipTarget').textContent = `为 ${rec.name} 选择动画 · 搜索“${q}”`;
+  loadLinkClips(q.toLowerCase());
+};
 $('linkClipMatch').onclick = loadLinkMatched;
 for (const [id, key] of [['linkGap', 'gap'], ['linkLift', 'lift'], ['linkFwd', 'fwd']]) {
   $(id).oninput = (ev) => { link.place[key] = Number(ev.target.value); applyLinkPlace(); linkExportHint(); };

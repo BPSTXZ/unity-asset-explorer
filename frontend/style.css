@@ -390,6 +390,11 @@ td.dim { color: var(--dim); font-size: 12px; max-width: 180px; overflow: hidden;
 .link-clipbox { display: flex; flex-direction: column; gap: 5px; flex: 1 1 100%; border-top: 1px solid var(--border); padding-top: 8px; }
 .link-clipbox.hidden { display: none; }
 .link-clipbox .anim-list { max-height: 150px; }
+.link-clipbox .anim-list .item.on { background: rgba(79, 140, 255, .14); }
+.anim-list .item .cur {
+  flex-shrink: 0; font-size: 10px; color: var(--accent); padding: 0 4px;
+  border: 1px solid rgba(79, 140, 255, .5); border-radius: 3px;
+}
 .link-panel .parts-foot { flex: 1 1 100%; border-top: 1px solid var(--border); padding-top: 7px; max-height: none; }
 .link-cliphead { display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: var(--dim); }
 .link-clipbox input[type="text"] {
