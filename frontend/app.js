@@ -30,9 +30,10 @@ let curTextured = false, partsPreviewTimer = null;
 let matAid = null, matTextured = true, matAsset = null, matTimer = null, matPickAid = null, matPickMat = null;
 
 // ---------------- 视图状态记忆（按项目路径存 localStorage，刷新 / 重开项目后恢复） ----------------
+let projectPathNow = '';   // 当前项目根（切换项目时用来判断是否要重置视图记忆）
 let viewSaveTimer = null;
 let pendingView = null;   // 待恢复的视角 / 贴图模式（打开资源时消费一次）
-const viewKeyFor = () => 'ae_view_' + (state.detected?.root || $('pathInput').value.trim() || '');
+const viewKeyFor = () => 'ae_view_' + (projectPathNow || state.detected?.root || $('pathInput').value.trim() || '');
 function camSnapshot() {
   if (!viewer?.current) return null;
   const { camera, controls } = viewer;
@@ -261,12 +262,20 @@ function parentOf(p) {
 // ---------------- 识别 / 扫描 ----------------
 function setProject(path) {
   const row = $('projRow');
+  const norm = (path || '').replace(/[\\/]+$/, '');
+  const switched = !!(projectPathNow && norm && norm !== projectPathNow);
+  if (norm) projectPathNow = norm;
   if (!path) { row.classList.add('hidden'); return; }
   const el = $('projName');
   const name = path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || path;
   el.textContent = '📦 ' + name;
   el.title = path;
   row.classList.remove('hidden');
+  // 换成另一个项目：上一个项目的筛选 / 搜索 / 预览 / 面板都不该跟过来
+  if (switched) {
+    resetViewMemory();
+    toast('已切换项目，视图已重置');
+  }
 }
 function showEngineBadge(d) {
   const badge = $('engineBadge');
@@ -408,6 +417,50 @@ function resetProjectUI() {
   $('exportDialog').classList.add('hidden');
   closeFavDialog();
   openHome();
+  projectPathNow = '';
+}
+
+// 切换项目时清空上一个项目留下的视图记忆：筛选 / 搜索 / 排序 / 分页 / 选中 / 预览 / 各面板
+function resetViewMemory() {
+  clearTimeout(viewSaveTimer); viewSaveTimer = null;
+  clearTimeout(partsTimer); clearTimeout(matTimer); clearTimeout(partsPreviewTimer);
+  pendingView = null;
+  viewRestoredFor = '';
+  Object.assign(state, {
+    typeFilter: null, search: '', total: 0, items: [], page: 0, current: null,
+    sortKey: null, sortDir: 1, favMode: false, favType: null,
+    charParts: {}, materials: {}, meshSubdiv: new Map(),
+  });
+  state.selected.clear();
+  selRow = null;
+  partsAid = null; partsAsset = null; partsTextured = false;
+  matAid = null; matAsset = null; matPickAid = null; matPickMat = null;
+  curTextured = false;
+  anim.clips = []; anim.charId = null; anim.clipId = null;
+  hideAnimPanel();
+  hideLinkPanel();
+  link.a = null; link.aClip = null; link.aClipName = '';
+  link.b = null; link.bClip = null; link.bClipName = '';
+  link.clipCache = {};
+  $('partsPanel').classList.add('hidden');
+  $('matPanel').classList.add('hidden');
+  closeGallery(); closeKp(); closeModguide(); closeFavDialog();
+  $('exportDialog').classList.add('hidden');
+  $('searchInput').value = '';
+  $('checkAll').checked = false;
+  for (const id of ['thName', 'thSize']) $(id).querySelector('.arrow').textContent = '';
+  updateExportButtons();
+  $('typeList').innerHTML = '<li class="empty">切换项目…</li>';
+  $('assetTbody').innerHTML = '<tr><td colspan="7" class="empty">切换项目…</td></tr>';
+  $('listCount').textContent = '0 项';
+  $('pageLabel').textContent = '1 / 1';
+  $('btnPrev').disabled = $('btnNext').disabled = true;
+  previewToken++;
+  destroyViewerCanvas();
+  $('previewTitle').textContent = '预览';
+  $('previewMeta').innerHTML = '';
+  $('previewActions').innerHTML = '';
+  $('previewBody').innerHTML = '<div class="placeholder">点击左侧资源进行预览</div>';
 }
 
 function renderTypeList(counts) {
