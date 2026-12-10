@@ -2358,18 +2358,21 @@ function updateLinkPos() {
     const rec = side === 'a' ? link.a : link.b;
     const clip = side === 'a' ? link.aClip : link.bClip;
     const pos = $(side === 'a' ? 'linkAPos' : 'linkBPos');
-    const btn = $(side === 'a' ? 'linkANext' : 'linkBNext');
+    const prev = $(side === 'a' ? 'linkAPrev' : 'linkBPrev');
+    const next = $(side === 'a' ? 'linkANext' : 'linkBNext');
+    const steps = $(side === 'a' ? 'linkASteps' : 'linkBSteps');
     const show = !!(rec && rec.type === 'Character' && clip != null);
-    btn.classList.toggle('hidden', !show);
-    btn.disabled = !show;
+    steps.classList.toggle('hidden', !show);
+    for (const b of [prev, next]) b.disabled = !show;
     const list = show ? linkClipList(side) : null;
     if (!list) { pos.classList.add('hidden'); pos.textContent = ''; pos.title = ''; continue; }
     const i = linkClipIndexOf(side);
     const nxt = list[(i + 1) % list.length];
+    const prv = list[(i - 1 + list.length) % list.length];
     pos.textContent = (i >= 0 ? (i + 1) : '—') + '/' + list.length;
     pos.classList.remove('hidden');
     pos.title = `当前动画在兼容列表里的位置（第 ${i >= 0 ? i + 1 : '?'} 条 / 共 ${list.length} 条）` +
-      (nxt ? `，下一个：${zhLabel(nxt.name, nxt.zh)}` : '');
+      `，上一个：${zhLabel(prv?.name || '', prv?.zh)}，下一个：${zhLabel(nxt?.name || '', nxt?.zh)}`;
   }
 }
 // 兼容检索是后端扫全景的慢活：同一条并发只跑一次，出结果后回填位置
@@ -2420,11 +2423,12 @@ function setLinkClip(side, c) {
     $('linkBClip').title = label;
   }
 }
-async function linkNextClip(side) {
+async function linkStepClip(side, dir) {
   const rec = side === 'a' ? link.a : link.b;
   const clip = side === 'a' ? link.aClip : link.bClip;
   if (!rec || rec.type !== 'Character' || clip == null) return;
-  const btn = $(side === 'a' ? 'linkANext' : 'linkBNext');
+  const btn = $(side === 'a' ? (dir < 0 ? 'linkAPrev' : 'linkANext')
+                             : (dir < 0 ? 'linkBPrev' : 'linkBNext'));
   let list = linkClipList(side);
   if (!list) {
     const old = btn.textContent;
@@ -2434,9 +2438,12 @@ async function linkNextClip(side) {
     if (!list || !list.length) { toast('没有可切换的兼容动画', true); updateLinkPos(); return; }
   }
   const i = list.findIndex(c => String(c.id) === String(clip));
-  const next = list[(i + 1) % list.length];
-  if (!next) { updateLinkPos(); return; }
-  setLinkClip(side, next);
+  const idx = i < 0
+    ? (dir < 0 ? list.length - 1 : 0)
+    : (i + dir + list.length) % list.length;
+  const pick = list[idx];
+  if (!pick) { updateLinkPos(); return; }
+  setLinkClip(side, pick);
   updateLinkPos();
   linkReload();
 }
@@ -2612,8 +2619,10 @@ $('linkSearch').oninput = () => {
 $('linkSearch').onfocus = () => linkSearchChars($('linkSearch').value.trim());
 $('linkAPick').onclick = () => linkPickClip('a');
 $('linkBPick').onclick = () => linkPickClip('b');
-$('linkANext').onclick = () => linkNextClip('a');
-$('linkBNext').onclick = () => linkNextClip('b');
+$('linkAPrev').onclick = () => linkStepClip('a', -1);
+$('linkANext').onclick = () => linkStepClip('a', 1);
+$('linkBPrev').onclick = () => linkStepClip('b', -1);
+$('linkBNext').onclick = () => linkStepClip('b', 1);
 $('linkClipSearch').oninput = () => {
   const q = $('linkClipSearch').value.trim();
   if (!q) { linkPickClip(link.pickSide); return; }  // 清空搜索 → 回到默认列表（有兼容结果就是兼容列表）

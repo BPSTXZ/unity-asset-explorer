@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Asset Explorer · 游戏资源提取</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%233780f6'/%3E%3Ctext x='16' y='23' font-size='18' font-family='sans-serif' fill='white' text-anchor='middle'%3EA%3C/text%3E%3C/svg%3E">
-<link rel="stylesheet" href="/style.css?v=55">
+<link rel="stylesheet" href="/style.css?v=59">
 <script type="importmap">
 {
   "imports": {
@@ -147,8 +147,11 @@
           <span id="linkAName" class="link-name">—</span>
           <button id="linkAPick" class="btn small ghost">选动画</button>
           <span id="linkAClip" class="link-clip">未选动画</span>
-          <span id="linkAPos" class="link-pos hidden"></span>
-          <button id="linkANext" class="btn small ghost link-next hidden" title="切到兼容列表里的下一条动画">下一个</button>
+          <span class="link-steps hidden" id="linkASteps">
+            <button id="linkAPrev" class="btn small ghost link-next" title="切到兼容列表里的上一条动画">上一个</button>
+            <span id="linkAPos" class="link-pos"></span>
+            <button id="linkANext" class="btn small ghost link-next" title="切到兼容列表里的下一条动画">下一个</button>
+          </span>
         </div>
         <div class="link-row">
           <span class="link-tag">B</span>
@@ -156,8 +159,11 @@
           <span id="linkBName" class="link-name" title="">未选搭档</span>
           <button id="linkBPick" class="btn small ghost" disabled>选动画</button>
           <span id="linkBClip" class="link-clip">—</span>
-          <span id="linkBPos" class="link-pos hidden"></span>
-          <button id="linkBNext" class="btn small ghost link-next hidden" title="切到兼容列表里的下一条动画">下一个</button>
+          <span class="link-steps hidden" id="linkBSteps">
+            <button id="linkBPrev" class="btn small ghost link-next" title="切到兼容列表里的上一条动画">上一个</button>
+            <span id="linkBPos" class="link-pos"></span>
+            <button id="linkBNext" class="btn small ghost link-next" title="切到兼容列表里的下一条动画">下一个</button>
+          </span>
         </div>
         <div id="linkCharList" class="link-list hidden"></div>
         <div id="linkFavBox" class="link-favbox hidden"></div>
@@ -471,6 +477,6 @@
 </div>
 
 <div id="toast" class="hidden"></div>
-<script type="module" src="/app.js?v=92"></script>
+<script type="module" src="/app.js?v=94"></script>
 </body>
 </html>
