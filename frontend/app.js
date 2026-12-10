@@ -2065,6 +2065,8 @@ function openLinkPanel(a, textured) {
     link.dockRO = new ResizeObserver(() => syncLinkDock());
     link.dockRO.observe($('linkPanel'));
   }
+  updateLinkPos();
+  autoLinkPos();
   linkReload();
 }
 async function linkSearchChars(q) {
@@ -2197,6 +2199,7 @@ async function loadLinkClips(q, matched = false) {
     if (link.pickSide !== side) return;
     cur.q = key; cur.list = items;
     renderLinkClips(items);
+    updateLinkPos();
   }
 }
 async function loadLinkMatched() {
@@ -2222,6 +2225,7 @@ async function loadLinkMatched() {
     $('linkClipTarget').textContent = `为 ${rec.name} 选择动画 · 兼容列表（${res.length}${res.length > 300 ? '，显示前 300' : ''}）` +
       (inList ? '' : ' · 当前动画不在兼容列表内');
     renderLinkClips(res.slice(0, 300), true);
+    updateLinkPos();
   };
   tick();
 }
@@ -2317,6 +2321,8 @@ async function linkReload() {
     $('linkSeek').disabled = false;
     $('linkExport').disabled = !link.b;
     linkExportHint();
+    updateLinkPos();
+    autoLinkPos();
   } catch (e) {
     toast('联动加载失败：' + e.message, true);
   } finally {
@@ -2329,6 +2335,110 @@ function linkExportHint() {
   const ba = link.b.type !== 'Character' || !link.bClip;
   wrap.title = `导出 ${link.a?.name || 'A'} + ${link.b?.name || 'B'}（对位：间距 ${link.place.gap.toFixed(2)}m / 朝向 ${link.place.rot}°）` +
     (ba ? '；B 为静态摆位，导出后保持静止' : '');
+}
+// ---- 联动选动画：当前在兼容列表里的位置 + 快速切下一条 ----
+// 优先用该角色算过的兼容列表；没有再退回空关键字的全局动画列表（搜索子集不算位置）
+function linkClipList(side) {
+  const rec = side === 'a' ? link.a : link.b;
+  if (!rec || rec.type !== 'Character') return null;
+  const c = link.clipCache[rec.id];
+  if (!c) return null;
+  if (c.matched && c.matched.length) return c.matched;
+  if (c.list && c.list.length && !c.q) return c.list;
+  return null;
+}
+function linkClipIndexOf(side) {
+  const list = linkClipList(side);
+  const clip = side === 'a' ? link.aClip : link.bClip;
+  if (!list || clip == null) return -1;
+  return list.findIndex(c => String(c.id) === String(clip));
+}
+function updateLinkPos() {
+  for (const side of ['a', 'b']) {
+    const rec = side === 'a' ? link.a : link.b;
+    const clip = side === 'a' ? link.aClip : link.bClip;
+    const pos = $(side === 'a' ? 'linkAPos' : 'linkBPos');
+    const btn = $(side === 'a' ? 'linkANext' : 'linkBNext');
+    const show = !!(rec && rec.type === 'Character' && clip != null);
+    btn.classList.toggle('hidden', !show);
+    btn.disabled = !show;
+    const list = show ? linkClipList(side) : null;
+    if (!list) { pos.classList.add('hidden'); pos.textContent = ''; pos.title = ''; continue; }
+    const i = linkClipIndexOf(side);
+    const nxt = list[(i + 1) % list.length];
+    pos.textContent = (i >= 0 ? (i + 1) : '—') + '/' + list.length;
+    pos.classList.remove('hidden');
+    pos.title = `当前动画在兼容列表里的位置（第 ${i >= 0 ? i + 1 : '?'} 条 / 共 ${list.length} 条）` +
+      (nxt ? `，下一个：${zhLabel(nxt.name, nxt.zh)}` : '');
+  }
+}
+// 兼容检索是后端扫全景的慢活：同一条并发只跑一次，出结果后回填位置
+function linkEnsureMatched(aid) {
+  const cache = link.clipCache[aid] || (link.clipCache[aid] = {});
+  if (cache.matched && cache.matched.length) return Promise.resolve(cache.matched);
+  link.posBusy = link.posBusy || new Set();
+  if (link.posBusy.has(aid)) return Promise.resolve(null);
+  link.posBusy.add(aid);
+  return (async () => {
+    try {
+      for (let i = 0; i < 600; i++) {
+        let st;
+        try { st = await (await api(`/api/character_clips/${aid}`)).json(); }
+        catch { return null; }
+        if (st.state === 'running') { await new Promise(r => setTimeout(r, 500)); continue; }
+        if (st.state === 'error') return null;
+        cache.matched = st.results || [];
+        return cache.matched;
+      }
+      return null;
+    } finally { link.posBusy.delete(aid); }
+  })();
+}
+// 打开面板/换人后，两侧都有动画时后台补一次兼容列表，把 x/y 位置显示出来
+function autoLinkPos() {
+  // 只有 A/B 两侧都选了动画时才值得去算列表位置（用户明确想要的场景）
+  if (!link.a || !link.b || link.aClip == null || link.bClip == null) return;
+  for (const side of ['a', 'b']) {
+    const rec = side === 'a' ? link.a : link.b;
+    const clip = side === 'a' ? link.aClip : link.bClip;
+    if (!rec || rec.type !== 'Character' || clip == null || linkClipList(side)) continue;
+    const aid = rec.id;
+    linkEnsureMatched(aid).then(list => {
+      if (list && link.active) updateLinkPos();
+    });
+  }
+}
+function setLinkClip(side, c) {
+  const label = zhLabel(c.name, c.zh);
+  if (side === 'a') {
+    link.aClip = c.id; link.aClipName = c.name;
+    $('linkAClip').textContent = label; $('linkAClip').classList.add('on');
+    $('linkAClip').title = label;
+  } else {
+    link.bClip = c.id; link.bClipName = c.name;
+    $('linkBClip').textContent = label; $('linkBClip').classList.add('on');
+    $('linkBClip').title = label;
+  }
+}
+async function linkNextClip(side) {
+  const rec = side === 'a' ? link.a : link.b;
+  const clip = side === 'a' ? link.aClip : link.bClip;
+  if (!rec || rec.type !== 'Character' || clip == null) return;
+  const btn = $(side === 'a' ? 'linkANext' : 'linkBNext');
+  let list = linkClipList(side);
+  if (!list) {
+    const old = btn.textContent;
+    btn.disabled = true; btn.textContent = '检索中…';
+    list = await linkEnsureMatched(rec.id);
+    btn.textContent = old;
+    if (!list || !list.length) { toast('没有可切换的兼容动画', true); updateLinkPos(); return; }
+  }
+  const i = list.findIndex(c => String(c.id) === String(clip));
+  const next = list[(i + 1) % list.length];
+  if (!next) { updateLinkPos(); return; }
+  setLinkClip(side, next);
+  updateLinkPos();
+  linkReload();
 }
 function linkTick(dt) {
   if (!link.active || !link.mixerA) return;
@@ -2502,6 +2612,8 @@ $('linkSearch').oninput = () => {
 $('linkSearch').onfocus = () => linkSearchChars($('linkSearch').value.trim());
 $('linkAPick').onclick = () => linkPickClip('a');
 $('linkBPick').onclick = () => linkPickClip('b');
+$('linkANext').onclick = () => linkNextClip('a');
+$('linkBNext').onclick = () => linkNextClip('b');
 $('linkClipSearch').oninput = () => {
   const q = $('linkClipSearch').value.trim();
   if (!q) { linkPickClip(link.pickSide); return; }  // 清空搜索 → 回到默认列表（有兼容结果就是兼容列表）
