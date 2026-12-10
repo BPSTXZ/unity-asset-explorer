@@ -1,4 +1,4 @@
-﻿import * as THREE from 'three';
+import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
@@ -1090,6 +1090,20 @@ async function showMeshPreview(a, token, opts = {}) {
       fn: (btn) => { btn.classList.toggle('primary', v.toggleWireframe()); } },
     { label: '重置视角', fn: () => v.current && v.frame(v.current) },
   ];
+  if (a.type === 'Mesh' || a.type === 'Character') {
+    actions.unshift({ label: '动画播放',
+      title: a.type === 'Character' ? '选择动画直接播放' : '该模型没有骨骼，只能在联动预览里按静态模型摆位',
+      fn: () => openAnimPanel(a, textured) });
+    actions.unshift({ label: '联动预览',
+      title: a.type === 'Character'
+        ? '再拉一个角色或模型同屏，各自播动画、共用一条时间轴，并可合并导出'
+        : '把当前模型当静态摆件参与联动：可与角色或另一个模型同屏，并合并导出',
+      fn: (btn) => {
+        if (link.active) { hideLinkPanel(); btn.classList.remove('primary'); return; }
+        openLinkPanel(a, textured);
+        btn.classList.add('primary');
+      } });
+  }
   if (a.type === 'Character') {
     actions.unshift({ label: '角色组装', fn: async (btn) => {
       btn.disabled = true; btn.textContent = '组装中…';
@@ -1100,14 +1114,6 @@ async function showMeshPreview(a, token, opts = {}) {
         alert('组装失败：' + e.message);
       }
     }});
-    actions.unshift({ label: '动画播放', fn: () => openAnimPanel(a, textured) });
-    actions.unshift({ label: '联动预览',
-      title: '再拉一个角色同屏，两人各播自己的动画、共用一条时间轴，并可合并导出',
-      fn: (btn) => {
-        if (link.active) { hideLinkPanel(); btn.classList.remove('primary'); return; }
-        openLinkPanel(a, textured);
-        btn.classList.add('primary');
-      } });
     const hidden = state.charParts[a.id]?.excluded?.size || 0;
     actions.unshift({ label: hidden ? `当前部件·隐${hidden}` : '当前部件',
                       fn: (btn) => togglePartsPanel(a, textured, btn) });
@@ -1730,6 +1736,17 @@ function openAnimPanel(a, textured) {
   anim.mode = 'manual'; anim.binds = []; anim.manual = [];
   $('animModeManual').classList.add('primary');
   $('animModeMatch').classList.remove('primary');
+  $('animModeMatch').disabled = a.type !== 'Character';
+  $('animClipBtn').disabled = a.type !== 'Character';
+  $('animSearch').disabled = a.type !== 'Character';
+  if (a.type !== 'Character') {
+    // 单网格模型没有骨骼：面板保留，但只能看说明，无法驱动动画
+    $('animDropdown').classList.add('hidden');
+    $('animScanState').textContent = '该模型没有骨骼，无法播放动画';
+    $('animList').innerHTML = '<div class="empty">这是纯网格模型（无骨骼），动画无法驱动它。<br>' +
+      '可以点「联动预览」把它当静态摆件和角色/其他模型同屏，并合并导出。</div>';
+    return;
+  }
   $('animScanState').textContent = '手动选择动画直接播放并绑定，无需等待匹配检索';
   loadBinds(); loadManual('');
 }
@@ -2001,7 +2018,7 @@ function syncLinkDock() {
   body.style.marginBottom = reserve > 4 ? reserve + 'px' : '';
 }
 function openLinkPanel(a, textured) {
-  if (!a || a.type !== 'Character') return;
+  if (!a || (a.type !== 'Character' && a.type !== 'Mesh')) return;
   const wasActive = link.active;
   // 先记住动画面板里正在播的那条，再关掉面板
   const liveClip = anim.active && anim.charId === a.id ? anim.clipId : null;
@@ -2009,12 +2026,14 @@ function openLinkPanel(a, textured) {
   const liveBinds = anim.charId === a.id ? (anim.binds || []) : [];
   hideAnimPanel();
   link.active = true; link.textured = textured;
-  link.a = { id: a.id, name: a.name };
+  link.a = { id: a.id, name: a.name, type: a.type };
+  const aStatic = a.type !== 'Character';
+  if (aStatic) { link.aClip = null; link.aClipName = ''; }
   if (liveClip) { link.aClip = liveClip; link.aClipName = liveName; }
-  if (!link.aClip && liveBinds.length) {
+  if (!aStatic && !link.aClip && liveBinds.length) {
     link.aClip = liveBinds[0].id; link.aClipName = liveBinds[0].name;
   }
-  if (!link.aClip) {
+  if (!aStatic && !link.aClip) {
     // 没开过动画面板 → 后台取一下该角色已绑定的动画作为默认
     api(`/api/character_binds/${a.id}`).then(r => r.json()).then(d => {
       const binds = d.binds || [];
@@ -2027,15 +2046,17 @@ function openLinkPanel(a, textured) {
     }).catch(() => {});
   }
   $('linkPanel').classList.remove('hidden');
-  $('linkAName').textContent = link.a.name;
-  $('linkAClip').textContent = link.aClipName ? zhLabel(link.aClipName) : '未选动画';
-  $('linkAClip').classList.toggle('on', !!link.aClip);
-  $('linkAClip').title = link.aClipName ? zhLabel(link.aClipName) : '';
+  $('linkAName').textContent = link.a.name + (aStatic ? '（静态模型）' : '');
+  $('linkAPick').disabled = aStatic;
+  $('linkAClip').textContent = aStatic ? '静态模型' : (link.aClipName ? zhLabel(link.aClipName) : '未选动画');
+  $('linkAClip').classList.toggle('on', !aStatic && !!link.aClip);
+  $('linkAClip').title = aStatic ? '纯网格模型没有骨骼，按静态摆位参与联动'
+    : (link.aClipName ? zhLabel(link.aClipName) : '');
   $('linkBClip').textContent = link.bClipName ? zhLabel(link.bClipName) : '—';
   $('linkBClip').classList.toggle('on', !!link.bClip);
   $('linkBName').textContent = link.b?.name || '未选搭档';
   $('linkBName').title = link.b?.name || '';
-  $('linkCount').textContent = link.b ? '2 人' : '1 人';
+  $('linkCount').textContent = link.b ? '2 个' : '1 个';
   applyLinkPlace();
   if (!wasActive) { link.time = 0; link.playing = true; }
   syncLinkDock();
@@ -2052,13 +2073,17 @@ async function linkSearchChars(q) {
   box.innerHTML = '<div class="item"><span>搜索中…</span></div>';
   let items = [];
   try {
-    const r = await (await api(`/api/assets?type=Character&search=${encodeURIComponent(q)}&limit=20`)).json();
-    items = r.items || [];
+    const qs = encodeURIComponent(q);
+    const [rc, rm] = await Promise.all([
+      (await api(`/api/assets?type=Character&search=${qs}&limit=14`)).json(),
+      (await api(`/api/assets?type=Mesh&search=${qs}&limit=14`)).json(),
+    ]);
+    items = [...(rc.items || []), ...(rm.items || [])];
   } catch (e) {
     box.innerHTML = `<div class="item"><span>搜索失败：${esc(e.message)}</span></div>`;
     return;
   }
-  if (!items.length) { box.innerHTML = '<div class="item"><span>没有匹配的角色</span></div>'; return; }
+  if (!items.length) { box.innerHTML = '<div class="item"><span>没有匹配的角色或模型</span></div>'; return; }
   box.innerHTML = '';
   const frag = document.createDocumentFragment();
   for (const it of items) {
@@ -2066,7 +2091,9 @@ async function linkSearchChars(q) {
     const div = document.createElement('div');
     div.className = 'item';
     const izh = it.zh && it.zh !== it.name ? `<i class="nm-zh">${esc(it.zh)}</i>` : '';
-    div.innerHTML = `<span>${esc(it.name)}${izh}</span><span class="meta">${fmtSize(it.size)}</span>`;
+    const badge = it.type === 'Character' ? '角色' : '模型·静态';
+    div.innerHTML = `<span>${esc(it.name)}${izh}</span>` +
+      `<span class="meta">${badge} · ${fmtSize(it.size)}</span>`;
     div.onclick = () => selectLinkPartner(it);
     frag.appendChild(div);
   }
@@ -2074,16 +2101,25 @@ async function linkSearchChars(q) {
 }
 async function selectLinkPartner(it) {
   const seq = ++link.loadSeq;
-  link.b = { id: it.id, name: it.name };
+  const isChar = it.type === 'Character';
+  link.b = { id: it.id, name: it.name, type: it.type };
   link.bClip = null; link.bClipName = '';
-  $('linkBName').textContent = it.name;
+  $('linkBName').textContent = it.name + (isChar ? '' : '（静态模型）');
   $('linkBName').title = it.name;
   $('linkSearch').value = '';
+  $('linkBPick').disabled = !isChar;
+  $('linkCount').textContent = '2 个';
+  $('linkCharList').classList.add('hidden');
+  if (!isChar) {
+    // 单网格模型没有骨骼：直接静态摆入，动画入口关掉
+    $('linkBClip').textContent = '静态模型';
+    $('linkBClip').classList.remove('on');
+    $('linkBClip').title = '纯网格模型没有骨骼，按静态摆位参与联动';
+    linkReload();
+    return;
+  }
   $('linkBClip').textContent = '加载可用动画…';
   $('linkBClip').classList.remove('on');
-  $('linkBPick').disabled = false;
-  $('linkCount').textContent = '2 人';
-  $('linkCharList').classList.add('hidden');
   // 默认取该角色已绑定的第一条动画；没有绑定就自动匹配一条兼容的，否则 B 根本不会加载
   let cid = null, cname = '', czh = '';
   try {
@@ -2111,6 +2147,10 @@ function linkPickClip(side) {
   link.pickSide = side;
   const rec = side === 'a' ? link.a : link.b;
   if (!rec) return;
+  if (rec.type && rec.type !== 'Character') {
+    toast('该模型没有骨骼，只能按静态摆位，无法选择动画', true);
+    return;
+  }
   $('linkClipBox').classList.remove('hidden');
   $('linkClipSearch').value = '';
   // 已有自动匹配结果就直接给兼容列表，省得再点一次「自动匹配兼容」
@@ -2224,8 +2264,7 @@ function linkUrl(side) {
   const clip = side === 'a' ? link.aClip : link.bClip;
   if (!rec) return null;
   if (!clip) {
-    // 没有动画也照样把搭档摆上来（静态姿势），否则选了角色却看不到人
-    if (side === 'a') return null;
+    // 没有动画也照样摆上来（静态）：角色是绑定姿势，单网格模型是纯静态几何
     return `/api/preview/${rec.id}?textured=${link.textured ? 1 : 0}` +
       partsExcludeQuery(rec.id) + matQuery(rec.id, link.textured);
   }
@@ -2237,16 +2276,12 @@ async function linkReload() {
   $('linkExport').disabled = true;
   $('linkPlay').disabled = true;
   $('linkSeek').disabled = true;
-  if (!link.aClip) {
+  if (!link.aClip && link.a?.type === 'Character') {
     $('linkAClip').textContent = '未选动画（点「选动画」）';
     $('linkAClip').classList.remove('on');
   }
   const ua = linkUrl('a'), ub = linkUrl('b');
-  if (!ua) {
-    $('linkAClip').textContent = '未选动画（点「选动画」）';
-    $('linkAClip').classList.remove('on');
-    return;
-  }
+  if (!ua) return;
   const v = mountCanvas();
   if (link.root) { v.clear(); link.root = null; }
   showPreviewLoading('联动加载中…');
@@ -2280,7 +2315,7 @@ async function linkReload() {
     $('linkSeek').value = Math.min(Math.round(link.time * 1000), Number($('linkSeek').max));
     $('linkPlay').disabled = false;
     $('linkSeek').disabled = false;
-    $('linkExport').disabled = !link.bClip;
+    $('linkExport').disabled = !link.b;
     linkExportHint();
   } catch (e) {
     toast('联动加载失败：' + e.message, true);
@@ -2290,8 +2325,10 @@ async function linkReload() {
 }
 function linkExportHint() {
   const wrap = $('linkExport');
-  if (!link.bClip) { wrap.title = link.b ? '搭档 B 当前是静态姿势，给它选一条动画后才能导出联动' : '给搭档 B 选择动画后才能导出联动'; return; }
-  wrap.title = `导出 ${link.a?.name || 'A'} + ${link.b?.name || 'B'}（对位：间距 ${link.place.gap.toFixed(2)}m / 朝向 ${link.place.rot}°）`;
+  if (!link.b) { wrap.title = '先选一个搭档（角色或模型）才能导出联动'; return; }
+  const ba = link.b.type !== 'Character' || !link.bClip;
+  wrap.title = `导出 ${link.a?.name || 'A'} + ${link.b?.name || 'B'}（对位：间距 ${link.place.gap.toFixed(2)}m / 朝向 ${link.place.rot}°）` +
+    (ba ? '；B 为静态摆位，导出后保持静止' : '');
 }
 function linkTick(dt) {
   if (!link.active || !link.mixerA) return;
@@ -2348,14 +2385,20 @@ function favMetaText(f) {
   const f1 = (n) => (Number(n) >= 0 ? '+' : '') + Number(n).toFixed(2);
   const zh = f.zh || {};
   const nm = (n) => zhLabel(n, zh[n]);
-  const aTxt = `${nm(f.a.name)}${f.a.clip_name ? ' · ' + nm(f.a.clip_name) : ' · 未选动画'}`;
-  const bTxt = f.b ? `${nm(f.b.name)}${f.b.clip_name ? ' · ' + nm(f.b.clip_name) : ' · 未绑定动画'}` : '单人';
+  const aChar = (f.a.type || 'Character') === 'Character';
+  const bChar = !f.b || (f.b.type || 'Character') === 'Character';
+  const aTxt = `${nm(f.a.name)}${aChar
+    ? (f.a.clip_name ? ' · ' + nm(f.a.clip_name) : ' · 未选动画')
+    : ' · 静态模型'}`;
+  const bTxt = f.b ? `${nm(f.b.name)}${bChar
+    ? (f.b.clip_name ? ' · ' + nm(f.b.clip_name) : ' · 未绑定动画')
+    : ' · 静态模型'}` : '单人';
   return `${aTxt}  ｜  ${bTxt}  ｜  间距 ${Number(f.gap).toFixed(2)} 高 ${f1(f.lift)} 前 ${f1(f.fwd)} ${Number(f.rot)}°`;
 }
 function renderLinkFavs() {
   const box = $('linkFavBox');
   if (!link.favs.length) {
-    box.innerHTML = '<div class="empty">还没有联动收藏。调好两人与对位后点右上角「☆ 收藏」。</div>';
+    box.innerHTML = '<div class="empty">还没有联动收藏。调好两方与对位后点右上角「☆ 收藏」。</div>';
     return;
   }
   box.innerHTML = '';
@@ -2379,36 +2422,46 @@ function renderLinkFavs() {
 }
 function applyLinkFav(f) {
   if (!f.ok || !f.a) { toast('这条收藏在当前项目里找不到角色，请在本项目里重新收藏一次', true); return; }
-  link.a = { id: f.a.aid, name: f.a.name };
-  link.aClip = f.a.clip || null;
-  link.aClipName = f.a.clip_name || '';
-  link.b = f.b ? { id: f.b.aid, name: f.b.name } : null;
-  link.bClip = f.b?.clip || null;
-  link.bClipName = f.b?.clip_name || '';
+  const aChar = (f.a.type || 'Character') === 'Character';
+  const bChar = !f.b || (f.b.type || 'Character') === 'Character';
+  link.a = { id: f.a.aid, name: f.a.name, type: f.a.type || 'Character' };
+  link.aClip = aChar ? (f.a.clip || null) : null;
+  link.aClipName = aChar ? (f.a.clip_name || '') : '';
+  link.b = f.b ? { id: f.b.aid, name: f.b.name, type: f.b.type || 'Character' } : null;
+  link.bClip = bChar ? (f.b?.clip || null) : null;
+  link.bClipName = bChar ? (f.b?.clip_name || '') : '';
   link.textured = !!f.textured;
   link.place = { gap: +f.gap, lift: +f.lift, fwd: +f.fwd, rot: +f.rot };
   $('linkGap').value = link.place.gap;
   $('linkLift').value = link.place.lift;
   $('linkFwd').value = link.place.fwd;
   $('linkRot').value = String(link.place.rot);
-  $('linkAName').textContent = link.a.name;
-  $('linkAClip').textContent = link.aClipName ? zhLabel(link.aClipName, f.zh?.['a_clip_name']) : '未选动画（点「选动画」）';
-  $('linkAClip').classList.toggle('on', !!link.aClip);
-  $('linkAClip').title = link.aClipName ? zhLabel(link.aClipName, f.zh?.['a_clip_name']) : '';
-  $('linkBName').textContent = link.b?.name || '未选搭档';
+  $('linkAName').textContent = link.a.name + (aChar ? '' : '（静态模型）');
+  $('linkAPick').disabled = !aChar;
+  $('linkAClip').textContent = aChar
+    ? (link.aClipName ? zhLabel(link.aClipName, f.zh?.['a_clip_name']) : '未选动画（点「选动画」）')
+    : '静态模型';
+  $('linkAClip').classList.toggle('on', aChar && !!link.aClip);
+  $('linkAClip').title = aChar
+    ? (link.aClipName ? zhLabel(link.aClipName, f.zh?.['a_clip_name']) : '')
+    : '纯网格模型没有骨骼，按静态摆位参与联动';
+  $('linkBName').textContent = link.b ? link.b.name + (bChar ? '' : '（静态模型）') : '未选搭档';
   $('linkBName').title = link.b?.name || '';
-  $('linkBPick').disabled = !link.b;
-  $('linkBClip').textContent = link.b ? (link.bClipName ? zhLabel(link.bClipName, f.zh?.['b_clip_name']) : '未绑定动画') : '—';
-  $('linkBClip').classList.toggle('on', !!link.bClip);
-  $('linkBClip').title = link.bClipName ? zhLabel(link.bClipName, f.zh?.['b_clip_name']) : '';
-  $('linkCount').textContent = link.b ? '2 人' : '1 人';
+  $('linkBPick').disabled = !link.b || !bChar;
+  $('linkBClip').textContent = !link.b ? '—'
+    : (bChar ? (link.bClipName ? zhLabel(link.bClipName, f.zh?.['b_clip_name']) : '未绑定动画') : '静态模型');
+  $('linkBClip').classList.toggle('on', bChar && !!link.bClip);
+  $('linkBClip').title = bChar
+    ? (link.bClipName ? zhLabel(link.bClipName, f.zh?.['b_clip_name']) : '')
+    : '纯网格模型没有骨骼，按静态摆位参与联动';
+  $('linkCount').textContent = link.b ? '2 个' : '1 个';
   $('linkFavBox').classList.add('hidden');
   applyLinkPlace();
   linkReload();
   toast('已还原联动：' + f.name);
 }
 async function exportLinked() {
-  if (!link.aClip || !link.bClip || !link.b) return;
+  if (!link.a || !link.b) return;
   const outDir = lastExportDir || await pickExportDir();
   if (!outDir) return;
   const fmt = $('linkFmt').value || '3mf';
@@ -2416,7 +2469,7 @@ async function exportLinked() {
   btn.disabled = true; const old = btn.textContent; btn.textContent = '导出中…';
   try {
     const sideBody = (aid, clip) => ({
-      aid, clip,
+      aid, clip: clip || null, textured: !!link.textured,
       exclude: [...(state.charParts[aid]?.excluded || [])].join(','),
       mat_hide: state.materials[aid]?.hidden?.size ? JSON.stringify([...state.materials[aid].hidden]) : '',
       mat_swap: state.materials[aid]?.swap?.size ? JSON.stringify(Object.fromEntries(state.materials[aid].swap)) : '',
@@ -2483,7 +2536,7 @@ $('linkFavOpen').onclick = async () => {
 $('linkClose').onclick = () => {
   const a = state.current, textured = link.textured;
   hideLinkPanel();
-  if (a && a.type === 'Character') showMeshPreview(a, ++previewToken, { textured, keepView: true });
+  if (a) showMeshPreview(a, ++previewToken, { textured, keepView: true });
 };
 
 // ---------------- 预览分发 ----------------

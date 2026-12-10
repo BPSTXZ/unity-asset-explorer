@@ -813,7 +813,7 @@ def _resolve_link_favs(project_dir: str = "") -> list[dict]:
             return None
         ch = _state["assets"][ci]
         cp = index.get(clip_key) if clip_key else None
-        return {"aid": ci, "name": ch["name"],
+        return {"aid": ci, "name": ch["name"], "type": ch["type"],
                 "clip": cp,
                 "clip_name": _state["assets"][cp]["name"] if cp is not None else ""}
 
@@ -1597,10 +1597,11 @@ def api_character_anim(aid: int, clip: int, textured: bool = False,
 
 class LinkedSide(BaseModel):
     aid: int
-    clip: int
+    clip: int | None = None    # 静态模型（Mesh）没有动画，可为空
     exclude: str = ""
     mat_hide: str = ""
     mat_swap: str = ""
+    textured: bool = True
 
 
 class LinkedExportReq(BaseModel):
@@ -1618,10 +1619,23 @@ class LinkedExportReq(BaseModel):
 
 
 def _linked_side_glb(side: LinkedSide, pose: float | None = None) -> tuple[bytes, dict]:
-    """单个角色 → GLB；pose 不为 None 时烘焙该帧姿态（用于静态格式）。"""
+    """单个参与方 → GLB：角色带动画；单网格模型按静态几何（pose 对静态模型无意义）。"""
     meta, reader = _get_reader(side.aid, deps=True)
-    if meta["type"] != "Character":
-        raise HTTPException(400, f"{meta['name']} 不是角色资源")
+    tname = meta["type"]
+    if tname == "Mesh":
+        if side.textured:
+            try:
+                glb = mesh_to_glb_textured(_load_env_deps(meta["file_path"]), reader,
+                                           _parse_mat_hide(side.mat_hide),
+                                           _swap_readers(_parse_mat_swap(side.mat_swap)))
+                return glb, meta
+            except ValueError:
+                pass
+        return mesh_to_glb(reader.read()), meta
+    if tname != "Character":
+        raise HTTPException(400, f"{meta['name']} 不是角色或模型资源")
+    if side.clip is None:
+        raise HTTPException(400, f"{meta['name']} 缺少动画")
     cmeta, creader = _get_reader(side.clip)
     if cmeta["type"] != "AnimationClip":
         raise HTTPException(400, "非动画资源")
