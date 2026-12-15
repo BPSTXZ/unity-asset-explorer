@@ -95,6 +95,9 @@ body {
 .proj-edit:hover { color: var(--accent); background: rgba(88,166,255,.12); border-color: rgba(88,166,255,.4); }
 .proj-edit:active { background: rgba(88,166,255,.22); }
 #projName { cursor: text; }
+.name-row { display: flex; align-items: center; gap: 6px; }
+.name-row #nameInput { flex: 1; min-width: 0; }
+.name-row #nameZh { flex: none; height: 30px; padding: 0 10px; font-size: 12px; }
 #typeList { list-style: none; }
 #typeList li {
   padding: 6px 8px; border-radius: 6px; cursor: pointer;

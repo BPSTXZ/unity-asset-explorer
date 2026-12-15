@@ -680,6 +680,59 @@ def api_projects_rename(req: RenameReq):
     return {"ok": True, **out}
 
 
+# 项目目录名里的噪声词 / 版本号 / 平台名：翻译前先剔掉，免得译出「胜利」这种尾巴
+_PROJ_NOISE = {
+    "the", "a", "an", "and", "of", "for",
+    "win", "windows", "win32", "win64", "x86", "x64", "pc", "mac", "macos", "linux",
+    "android", "ios", "apk", "apks", "xapk", "obb", "exe", "zip", "rar", "7z", "ipa",
+    "demo", "ver", "version", "v", "final", "full", "repack", "cracked", "uncensored",
+    "censored", "patch", "update", "setup", "installer", "install", "edition",
+    "goty", "gog", "steam", "game", "build", "beta", "alpha", "release", "chs", "eng",
+}
+
+
+def _project_name_core(name: str) -> str:
+    """目录名 / 文件名 → 可翻译的核心名：去扩展名、版本号、平台与噪声词。"""
+    n = (name or "").strip()
+    n = re.sub(r"\.(apk|apks|xapk|obb|zip|rar|7z|ipa|exe|dat|unity3d)$", "", n, flags=re.I)
+    n = re.sub(r"[（(\[].*?[)）\]]", " ", n)                  # 括号里的版本 / 汉化说明
+    toks = re.split(r"[\s._\-+~,，、]+", n)
+    keep = []
+    for t in toks:
+        if not t:
+            continue
+        t = re.sub(r"^v(?=\d)", "", t, flags=re.I)
+        if re.fullmatch(r"[\d.]+[a-z]?", t, flags=re.I):      # 0.994 / 2.0.3 / 1.13b
+            continue
+        parts = re.findall(r"[A-Z]+(?![a-z])|[A-Z][a-z]*|[a-z]+|\d+", t)  # 驼峰拆分
+        for w in parts:
+            if not w or w.isdigit():
+                continue
+            if w.lower() in _PROJ_NOISE:
+                continue
+            keep.append(w)
+    return " ".join(keep) or (name or "").strip()
+
+
+class ProjNameZhReq(BaseModel):
+    name: str = ""
+
+
+@app.post("/api/projects/name_zh")
+def api_projects_name_zh(req: ProjNameZhReq):
+    """项目名一键翻译：复用资源名释义词典（英文 / 拼音同一套拆词），未命中再走已配置的在线翻译。"""
+    raw = (req.name or "").strip()[:120]
+    if not raw:
+        raise HTTPException(400, "未指定名称")
+    if re.search(r"[\u4e00-\u9fff]", raw):
+        return {"name": raw, "core": raw, "zh": raw}
+    core = _project_name_core(raw)
+    zh = _name_zh([core], allow_online=True).get(core, "") or ""
+    if not zh and core != raw:
+        zh = _name_zh([raw], allow_online=True).get(raw, "") or ""
+    return {"name": raw, "core": core, "zh": zh}
+
+
 @app.get("/api/assets")
 def api_assets(type: str | None = None, search: str = "", offset: int = 0, limit: int = 200):
     items = _state["assets"]

@@ -432,6 +432,29 @@ async function submitProjectName(name) {
 }
 $('nameConfirm').onclick = () => submitProjectName($('nameInput').value.trim());
 $('nameReset').onclick = () => submitProjectName('');
+$('nameZh').onclick = async () => {
+  const btn = $('nameZh');
+  const path = renameCtx?.path || projectPathNow || '';
+  const src = path ? projDisplay(path).orig : $('nameInput').value.trim();
+  if (!src) return toast('先识别或打开一个项目', true);
+  btn.disabled = true;
+  const old = btn.textContent;
+  btn.textContent = '译…';
+  try {
+    const r = await (await postJson('/api/projects/name_zh', { name: src })).json();
+    if (r.zh) {
+      $('nameInput').value = r.zh;
+      $('nameInput').focus();
+      $('nameInput').select();
+    } else {
+      toast(`「${src}」没有查到中文译名，可手动填写（词典未收录，配置在线翻译后可兜底）`, true);
+    }
+  } catch (e) {
+    toast('翻译失败：' + e.message, true);
+  }
+  btn.disabled = false;
+  btn.textContent = old;
+};
 $('nameCancel').onclick = closeNameDialog;
 $('nameDialog').onclick = (ev) => { if (ev.target.id === 'nameDialog') closeNameDialog(); };
 $('nameInput').onkeydown = (ev) => {
