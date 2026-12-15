@@ -22,10 +22,10 @@ def _safe(name: str) -> str:
 class UEExportJob:
     """与 Unity 的 ExportJob 保持同一套 status() 字段，导出面板不用改。"""
 
-    def __init__(self, ids: list[int], out_dir: Path, assets: list[dict], pak_paths: list[str],
+    def __init__(self, ids: list[int], out_dir, assets: list[dict], pak_paths: list[str],
                  aes_key: str = "", with_json: bool = False):
         self.ids = ids
-        self.out_dir = out_dir
+        self.out_dir = Path(out_dir) if not isinstance(out_dir, Path) else out_dir
         self.assets = assets
         self.pak_paths = pak_paths
         self.aes_key = aes_key

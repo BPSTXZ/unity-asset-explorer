@@ -251,8 +251,9 @@ class UEScanJob:
             if self._cancelled:
                 return
             if self.oodle_skipped:
-                self.notes.insert(0, f"有 {self.oodle_skipped} 个资源用 Oodle 压缩，缺少 oo2core 动态库无法读取"
-                                     "（把 oo2core_*_win64.dll 放到程序目录的 dll\\ 下即可）")
+                from .pak import oodle_hint
+                self.notes.insert(0, f"有 {self.oodle_skipped} 个资源用 Oodle 压缩、暂时读不出。"
+                                     + oodle_hint())
             if self.read_errors:
                 self.notes.append(f"{self.read_errors} 个资源读取失败，已跳过")
             save_manifest(self.root, self.paks, assets)

@@ -10,14 +10,16 @@ import struct
 UE_PACKAGE_TAG = 0x9E2A83C1
 UE_PACKAGE_TAG_SWAPPED = 0xC1832A9E
 
-# ---- UE4 版本门槛（EUnrealEngineObjectUE4Version / UE3 残留常量）----
-UE4_TOTAL_HEADER = 249
-UE4_FOLDER = 269
-UE4_SERIALIZE_TEXT = 797
-UE4_NAME_HASHES = 887
-UE4_TEMPLATE_INDEX = 895
-UE4_EXPORT64 = 901
-UE4_LOCALIZATION_ID = 911
+# ---- UE4 版本门槛（EUnrealEngineObjectUE4Version / UE3 残留常量，取自 CUE4Parse 枚举实际值）----
+UE4_TOTAL_HEADER = 249      # UE3: MOVED_EXPORTIMPORTMAPS_ADDED_TOTALHEADERSIZE
+UE4_FOLDER = 269            # UE3: FOLDER_ADDED
+UE4_SERIALIZE_TEXT = 459    # SERIALIZE_TEXT_IN_PACKAGES
+UE4_NAME_HASHES = 504       # NAME_HASHES_SERIALIZED
+UE4_TEMPLATE_INDEX = 508    # TemplateIndex_IN_COOKED_EXPORTS
+UE4_EXPORT64 = 511          # e64BIT_EXPORTMAP_SERIALSIZES
+UE4_LOCALIZATION_ID = 516   # ADDED_PACKAGE_SUMMARY_LOCALIZATION_ID（非编辑器专用包才有）
+
+PKG_FILTER_EDITOR_ONLY = 0x80000000
 
 # ---- UE5 版本门槛 ----
 UE5_SOFT_OBJECT_PATHS = 1008
@@ -55,6 +57,9 @@ class _Reader:
 
     def u32(self) -> int:
         self.need(4); v = struct.unpack_from("<I", self.b, self.p)[0]; self.p += 4; return v
+
+    def u8(self) -> int:
+        self.need(1); v = self.b[self.p]; self.p += 1; return v
 
     def i64(self) -> int:
         self.need(8); v = struct.unpack_from("<q", self.b, self.p)[0]; self.p += 8; return v
@@ -113,8 +118,12 @@ def _read_summary(data: bytes, ue4: int | None = None, ue5: int | None = None) -
     soft_count = soft_offset = 0
     if v_ue5 >= UE5_SOFT_OBJECT_PATHS:
         soft_count = r.i32(); soft_offset = r.i32()
-    loc_id = r.fstring() if v_ue4 >= UE4_LOCALIZATION_ID else ""
-    if v_ue4 >= UE4_SERIALIZE_TEXT:
+    # 熟包通常带 PKG_FilterEditorOnly，此时引擎不写 LocalizationId
+    if v_ue4 >= UE4_LOCALIZATION_ID and not (flags & PKG_FILTER_EDITOR_ONLY):
+        loc_id = r.fstring()
+    else:
+        loc_id = ""
+    if v_ue4 >= UE4_SERIALIZE_TEXT or v_ue5 >= 1000:
         gath_count = r.i32(); gath_offset = r.i32()
     else:
         gath_count = gath_offset = 0
@@ -177,12 +186,13 @@ def _read_imports(data: bytes, s: dict, names: list[str]) -> list[dict]:
 
 
 def _read_exports_head(data: bytes, s: dict, names: list[str], limit: int = 1) -> list[dict]:
-    """只读导出表前 limit 项的开头字段：类索引 / 外层 / 名字。"""
+    """读导出表前 limit 项：类索引 / 外层 / 名字 / 导出数据偏移与长度。"""
     if s["export_count"] <= 0 or s["export_offset"] <= 0:
         return []
     r = _Reader(data, s["export_offset"])
     out = []
     has_tpl = s["ue4"] >= UE4_TEMPLATE_INDEX or s["ue5"] >= 1000
+    wide = s["ue4"] >= UE4_EXPORT64 or s["ue5"] >= 1000
     for _ in range(min(limit, s["export_count"])):
         cls = r.i32()
         r.i32()                              # SuperIndex
@@ -190,7 +200,13 @@ def _read_exports_head(data: bytes, s: dict, names: list[str], limit: int = 1) -
             r.i32()                          # TemplateIndex
         outer = r.i32()
         obj = r.fname(names)
-        out.append({"class_index": cls, "outer": outer, "name": obj})
+        r.u32()                              # ObjectFlags
+        if wide:
+            size = r.i64(); offset = r.i64()
+        else:
+            size = r.i32(); offset = r.i32()
+        out.append({"class_index": cls, "outer": outer, "name": obj,
+                    "serial_size": size, "serial_offset": offset})
     return out
 
 
@@ -209,8 +225,48 @@ def _resolve_class(export: dict | None, imports: list[dict]) -> str:
     return "Class"
 
 
+def _score_profile(data: bytes, s: dict, names: list[str]) -> int:
+    """给候选画像打分：字段自洽加分，越像真包分越高。"""
+    size = len(data)
+    score = 0
+    th = s["total_header"]
+    if 0 < th <= size:
+        score += 3
+    if names and all(n and n.isprintable() and len(n) < 200 for n in names[:24]):
+        score += 2
+    if s["name_offset"] and 32 <= s["name_offset"] < size:
+        score += 1
+    if s["ue5"] >= UE5_SOFT_OBJECT_PATHS:
+        if s["soft_count"] == 0 and s["soft_offset"] == 0:
+            score += 2
+        elif 0 < s["soft_offset"] < size:
+            score += 2
+        else:
+            score -= 2
+    ec, eo = s["export_count"], s["export_offset"]
+    if 0 < ec <= 200000 and 32 <= eo < size:
+        score += 2
+        try:
+            head = _read_exports_head(data, s, names, limit=1)
+            if head:
+                ex = head[0]
+                if ex["serial_size"] >= 0 and 0 <= ex["serial_offset"] <= size:
+                    score += 2
+                if ex["serial_offset"] == size:
+                    score += 2          # 熟包常见：导出数据正好接在 uasset 尾部
+                if ex["name"] in names:
+                    score += 1
+        except Exception:
+            score -= 2
+    elif ec > 0:
+        score -= 3
+    return score
+
+
 def detect_profile(data: bytes) -> tuple[int, int, dict | None]:
-    """unversioned 包：按候选引擎版本试解，取第一个自洽的。"""
+    """unversioned 包：按候选引擎版本试解，取自洽度最高的画像。"""
+    best: tuple[int, int, dict] | None = None
+    best_score = -99
     for ue4, ue5 in PROFILES:
         try:
             s = _read_summary(data, ue4, ue5 if ue5 else None)
@@ -221,15 +277,20 @@ def detect_profile(data: bytes) -> tuple[int, int, dict | None]:
                 continue
             if not names:
                 continue
-            # 名称表应当都是可打印短串
             ok = sum(1 for n in names[:24] if n and len(n) < 200 and n.isprintable())
             if ok < max(1, min(len(names), 24) - 2):
                 continue
-            s["_names_preview"] = names[:8]
-            return ue4, ue5, s
+            score = _score_profile(data, s, names)
+            if score > best_score:
+                best_score = score
+                best = (ue4, ue5, s)
         except Exception:
             continue
-    return 0, 0, None
+    if best is None:
+        return 0, 0, None
+    ue4, ue5, s = best
+    s["_names_preview"] = (s.get("_names_preview") or [])
+    return ue4, ue5, s
 
 
 def parse_uasset(data: bytes, with_names: bool = False, ue4: int | None = None,

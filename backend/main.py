@@ -485,6 +485,7 @@ def api_detect(req: PathReq):
         saved = ue_saved_key(result.get("root") or raw)
         result["has_key"] = bool(saved)
         result["oodle"] = bool(ue_oodle_path())
+        result["oodle_path"] = ue_oodle_path() or ""
         if saved:
             _state["ue_key"] = saved
         probe = ue_probe_paks(paks[:8], saved)
@@ -1226,7 +1227,7 @@ _thumb_sem = threading.Semaphore(3)  # 限制并发解码，避免滚动时内�
 
 
 def _ue_placeholder_png(text: str, w: int = 256, h: int = 128) -> bytes:
-    """UE 资源暂未接入解码时的占位图（P1 换真实贴图）。"""
+    """UE 资源解码失败时的占位图（真实贴图由 backend/ue/texture.py 解）。"""
     from PIL import Image, ImageDraw
     img = Image.new("RGB", (w, h), (34, 37, 43))
     d = ImageDraw.Draw(img)
@@ -1239,6 +1240,43 @@ def _ue_placeholder_png(text: str, w: int = 256, h: int = 128) -> bytes:
     return buf.getvalue()
 
 
+_ue_tex_cache: dict[str, dict] = {}
+_ue_tex_lock = threading.Lock()
+
+
+def _ue_texture(aid: int) -> dict:
+    """读 UE 贴图（带缓存）：返回 {image, width, height, pixel_format, ...} 或抛错。"""
+    from .ue.texture import read_texture
+    meta = _state["assets"][aid]
+    entry = (meta.get("extra") or {}).get("entry") or meta.get("cab") or ""
+    cache_key = hashlib.md5(f"{entry}|{meta.get('size')}".encode("utf-8")).hexdigest()[:20]
+    with _ue_tex_lock:
+        hit = _ue_tex_cache.get(cache_key)
+    if hit:
+        return hit
+    paks = (_state["detect"] or {}).get("paks") or ue_find_paks(_state["scan_path"] or "")
+    ps = UEPakSet(paks, _state["ue_key"])
+    try:
+        data = read_texture(ps, entry)
+    finally:
+        ps.close()
+    with _ue_tex_lock:
+        if len(_ue_tex_cache) > 64:
+            _ue_tex_cache.clear()
+        _ue_tex_cache[cache_key] = data
+    return data
+
+
+def _ue_tex_png(aid: int, max_side: int) -> bytes:
+    from .ue.texture import TextureError, to_png
+    try:
+        return to_png(_ue_texture(aid)["image"], max_side)
+    except TextureError:
+        raise
+    except Exception as ex:
+        raise TextureError(str(ex))
+
+
 @app.get("/api/thumbnail/{aid}")
 def api_thumbnail(aid: int):
     if aid < 0 or aid >= len(_state["assets"]):
@@ -1247,7 +1285,12 @@ def api_thumbnail(aid: int):
     if _is_unreal():
         if meta["type"] not in UE_IMAGE_TYPES:
             raise HTTPException(400, "非图片资源")
-        return Response(_ue_placeholder_png("UE " + meta["type"], 64, 64), media_type="image/png")
+        # 解得出真实贴图就返回真实缩略图，解不出（Oodle / ASTC / 虚拟贴图）回占位图
+        try:
+            return Response(_ue_tex_png(aid, 96), media_type="image/png")
+        except Exception as ex:
+            return Response(_ue_placeholder_png(f"UE {meta['type']}\n{str(ex)[:40]}", 96, 96),
+                            media_type="image/png")
     if meta["type"] not in IMAGE_TYPES:
         raise HTTPException(400, "非图片资源")
     key = hashlib.md5(_asset_key(meta).encode("utf-8")).hexdigest()[:16]
@@ -1267,6 +1310,19 @@ def api_thumbnail(aid: int):
                 img.save(buf, format="PNG")
                 png.write_bytes(buf.getvalue())
     return FileResponse(png, media_type="image/png")
+
+
+@app.get("/api/ue/texture/{aid}")
+def api_ue_texture(aid: int, max_side: int = 2048):
+    """UE 贴图的真实预览图（mip0 → PNG）。"""
+    if aid < 0 or aid >= len(_state["assets"]):
+        raise HTTPException(404, "资源不存在，请先扫描")
+    if not _is_unreal():
+        raise HTTPException(400, "当前不是 UE 项目")
+    try:
+        return Response(_ue_tex_png(aid, max(64, min(max_side, 4096))), media_type="image/png")
+    except Exception as ex:
+        raise HTTPException(415, f"贴图解码失败：{ex}")
 
 
 def _parse_exclude(s: str) -> set:
@@ -1385,7 +1441,7 @@ def _subdiv_preview_glb(aid: int, subdiv: int, smooth: bool, part_levels, build_
 
 
 def _ue_preview(aid: int, tname: str):
-    """UE 资源预览（P0）：返回包结构摘要文本；贴图/音频解码在 P1 接入。"""
+    """UE 资源预览：包结构摘要文本；贴图额外给尺寸 / 像素格式 / 解码状态。"""
     meta = _state["assets"][aid]
     extra = meta.get("extra") or {}
     entry = extra.get("entry") or ""
@@ -1408,6 +1464,18 @@ def _ue_preview(aid: int, tname: str):
             "【导出对象】",
             f"  {info['primary_export'] or '(无)'} : {info['class']}",
         ]
+        if tname in UE_IMAGE_TYPES:
+            try:
+                tex = _ue_texture(aid)
+                lines += ["", "【贴图】",
+                          f"  尺寸：{tex['width']} × {tex['height']} · 像素格式：{tex['pixel_format']}",
+                          f"  mip：{tex['mip_count']} 级 · 首级 mip：{tex['first_mip']} · 切片：{tex['slices']}",
+                          f"  像素位置：{tex['container'].get('in')} @ {tex['container'].get('offset')}",
+                          "  上方即为解码后的 mip0 画面。"]
+            except Exception as tex_ex:
+                lines += ["", "【贴图】", f"  解码失败：{tex_ex}",
+                          "  常见原因：像素数据在 .ubulk 且为 Oodle 压缩（需 oo2core 动态库），"
+                          "或移动端 ASTC / 虚拟贴图暂不支持。"]
         imps = info.get("imports") or []
         if imps:
             lines += ["", "【依赖（导入表前 20 项）】"]
@@ -1416,7 +1484,7 @@ def _ue_preview(aid: int, tname: str):
         names = info.get("names") or []
         if names:
             lines += ["", "【名称表前 40 项】", "  " + ", ".join(names[:40])]
-        lines += ["", "说明：P0 只读模式。贴图 / 音频 / 模型的可视化解码与 GLB 导出在下一阶段接入，"]
+        lines += ["", "说明：只读模式。模型 / 音频的可视化与 GLB 导出在下一阶段接入，"]
         lines.append("      当前可直接「导出选中的资源」把原包（uasset + uexp + ubulk）取出来。")
     except Exception as e:
         lines += ["", f"读取包信息失败：{e}"]

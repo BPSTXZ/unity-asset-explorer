@@ -22,3 +22,6 @@ Thumbs.db
 
 # 日志
 *.log
+
+# 测试样本产物（脚本会重新生成）
+tests/out/

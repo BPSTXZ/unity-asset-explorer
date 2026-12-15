@@ -29,6 +29,7 @@ const TYPE_ZH = {
 };
 const zh = (t) => TYPE_ZH[t] || t;
 const IMAGE_TYPES = ['Texture2D', 'Sprite', 'Cubemap'];
+const UE_IMAGE_TYPES = ['Texture2D', 'TextureCube', 'Texture2DArray', 'VolumeTexture'];
 const EDITABLE_TYPES = ['TextAsset', 'MonoBehaviour', 'ScriptableObject', 'GameObject'];
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -2811,6 +2812,14 @@ async function showPreview(a) {
       const pre = document.createElement('pre');
       pre.textContent = text;
       $('previewBody').innerHTML = '';
+      // 贴图类：先放解码出来的 mip0 画面，再放包结构文本
+      if (UE_IMAGE_TYPES.includes(a.type)) {
+        const img = document.createElement('img');
+        img.className = 'tex';
+        img.src = `/api/ue/texture/${a.id}?max_side=1024`;
+        img.onerror = () => img.remove();
+        $('previewBody').appendChild(img);
+      }
       $('previewBody').appendChild(pre);
       hidePreviewLoading();
       return;

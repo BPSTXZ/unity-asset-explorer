@@ -19,20 +19,68 @@ except Exception:  # pragma: no cover
 _REPO_DIR = Path(__file__).resolve().parents[2]
 
 
-def _find_oodle() -> str:
-    """找 oo2core 动态库：环境变量 → 项目 dll/ → 项目根 → 系统目录。
+_OODLE_PATTERNS = ["oo2core*.dll", "oo2core*.so", "liboo2core*.so", "liboo2core*.dylib"]
 
-    Oodle 是 RAD 的私有压缩库，需要随游戏或由用户自备；找不到时只能读未压 Oodle 的 pak。
-    """
-    env = os.environ.get("AE_OODLE_DLL", "").strip()
-    if env and Path(env).is_file():
-        return env
-    pats = ["oo2core*.dll", "oo2core*.so", "liboo2core*.so", "liboo2core*.dylib"]
-    for base in (_REPO_DIR / "dll", _REPO_DIR, Path(os.environ.get("SystemRoot", r"C:\Windows"))):
-        if not base.is_dir():
+
+def _oodle_dirs() -> list[Path]:
+    """可能放 oo2core 的位置：环境变量 → 项目 dll/ → 项目根 → 系统目录 → PATH → UE 引擎安装。"""
+    dirs: list[Path] = []
+    env = os.environ.get("AE_OODLE_DLL", "").strip().strip('"')
+    if env:
+        p = Path(env)
+        if p.is_file():
+            dirs.append(p)          # 直接指到 dll
+        elif p.is_dir():
+            dirs.append(p)
+    dirs += [_REPO_DIR / "dll", _REPO_DIR, _REPO_DIR / "tools",
+             Path(os.environ.get("SystemRoot", r"C:\Windows"))]
+    for seg in (os.environ.get("PATH") or "").split(os.pathsep):
+        if seg.strip():
+            dirs.append(Path(seg.strip()))
+    # UE 引擎安装目录：引擎自带 Oodle（随工程分发时可从这里复制）
+    seen: set[str] = set()
+    for key in ("ProgramFiles", "ProgramFiles(x86)"):
+        base = os.environ.get(key)
+        if not base:
             continue
-        for pat in pats:
-            hits = sorted(base.glob(pat))
+        root = Path(base) / "Epic Games"
+        if not root.is_dir():
+            continue
+        try:
+            for ue in sorted(root.glob("UE_*")):
+                for sub in ("Engine/Binaries/ThirdParty/Oodle", "Engine/Binaries/Win64",
+                            "Engine/Plugins/Experimental/Oodle"):
+                    d = ue / sub
+                    if d.is_dir():
+                        dirs.append(d)
+                        dirs.extend(sorted(d.glob("*/*"))[:8])
+        except OSError:
+            pass
+    out = []
+    for d in dirs:
+        k = str(d).lower()
+        if k not in seen:
+            seen.add(k)
+            out.append(d)
+    return out
+
+
+def _find_oodle() -> str:
+    """找 oo2core 动态库。
+
+    Oodle 是 RAD 的私有压缩库，需要随游戏或由用户自备；找不到时只能读未用 Oodle 压缩的 pak。
+    查找顺序：AE_OODLE_DLL → 项目 dll/ → 项目根 → 系统目录 / PATH → 本机 UE 引擎安装目录。
+    """
+    for d in _oodle_dirs():
+        if d.is_file():
+            return str(d)
+        if not d.is_dir():
+            continue
+        for pat in _OODLE_PATTERNS:
+            try:
+                hits = sorted(d.glob(pat))
+            except OSError:
+                continue
             if hits:
                 return str(hits[0])
     return ""
@@ -41,8 +89,11 @@ def _find_oodle() -> str:
 _OODLE = ""
 
 
-def oodle_path() -> str:
+def oodle_path(force: bool = False) -> str:
+    """当前生效的 oo2core 路径（空 = 没有）；force=True 时重新查找并重新注册。"""
     global _OODLE
+    if force:
+        _OODLE = ""
     if _OODLE == "":
         _OODLE = _find_oodle()
         if _OODLE and repak is not None:
@@ -51,6 +102,14 @@ def oodle_path() -> str:
             except Exception:
                 pass
     return _OODLE
+
+
+def oodle_hint() -> str:
+    """没装 Oodle 时给用户的修复指引。"""
+    return ("缺少 oo2core 动态库：把 oo2core_*_win64.dll 放到 "
+            f"{_REPO_DIR / 'dll'}（或设环境变量 AE_OODLE_DLL 指向该 dll），"
+            "也可以从本机 UE 引擎目录 Engine/Binaries/ThirdParty/Oodle 复制一份；"
+            "没有它时只能用 Zlib 压缩的资源。")
 
 
 class PakError(RuntimeError):
