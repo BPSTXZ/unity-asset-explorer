@@ -3731,14 +3731,16 @@ function fmtAgo(ts) {
 function homeCard(p) {
   const card = document.createElement('div');
   card.className = 'home-card' + (p.current ? ' current' : '');
-  const [sz, sc] = SCAN_ZH[p.scan_state] || SCAN_ZH.idle;
+  const gone = p.exists === false;
+  const [sz, sc] = gone ? ['资源已删除', 'st-missing'] : (SCAN_ZH[p.scan_state] || SCAN_ZH.idle);
   const engine = [p.engine_label, p.unity_version,
     p.scripting_backend && p.scripting_backend !== 'unknown' ? p.scripting_backend : '']
     .filter(Boolean).join(' · ');
-  const prog = (p.scan_state === 'scanning' && p.total_files)
+  const prog = (!gone && p.scan_state === 'scanning' && p.total_files)
     ? `<div class="hc-prog"><div class="bar" style="width:${Math.round((p.done_files || 0) / p.total_files * 100)}%"></div></div>` : '';
   const orig = p.orig_name || p.path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || p.path;
   const renamed = p.name && p.name !== orig;
+  if (gone) card.classList.add('missing');
   card.innerHTML =
     `<div class="hc-top"><span class="hc-name" title="${esc(p.path)}${renamed ? esc('\n原名：' + orig) : ''}\n双击可改名">${esc(p.name || orig)}</span>` +
     `<button class="hc-rename" title="自定义项目名">✎</button>` +
@@ -3746,7 +3748,7 @@ function homeCard(p) {
     `<div class="hc-engine">${esc(engine || '未识别引擎')}</div>` +
     `<div class="hc-path" title="${esc(p.path)}">${esc(p.path)}</div>` + prog +
     `<div class="hc-meta"><span>${p.asset_count ? p.asset_count + ' 资源' : (p.asset_file_count ? p.asset_file_count + ' 资源文件' : '—')}</span><span>${fmtAgo(p.last_opened)}</span></div>` +
-    `<div class="hc-actions"><button class="btn small primary hc-open">${p.current && p.asset_count ? '继续' : '打开'}</button>` +
+    `<div class="hc-actions"><button class="btn small primary hc-open">${gone ? '已失效 · 移除' : (p.current && p.asset_count ? '继续' : '打开')}</button>` +
     `<button class="btn small ghost hc-del" title="从列表移除">✕</button></div>`;
   card.querySelector('.hc-open').onclick = () => openProject(p);
   const renameIt = (ev) => {
@@ -3764,12 +3766,33 @@ function homeCard(p) {
   };
   return card;
 }
+// 项目对应的游戏资源已被删除 / 移动：提示是否从列表移除（连带该项目的扫描清单缓存）
+async function askDropMissing(p) {
+  const nm = p.name || p.orig_name || p.path;
+  if (!confirm(`找不到游戏资源：\n${p.path}\n\n它可能已被删除或移动，工作台里还留着它的清单缓存。\n\n是否移除本项目「${nm}」？（只清本地清单/缓存，不动磁盘文件，收藏保留）`)) {
+    toast('已保留该项目记录，可稍后重新接入', true);
+    return;
+  }
+  try {
+    if (p.current) await postJson('/api/project/remove', {});
+    else await postJson('/api/projects/forget', { path: p.path, purge: true });
+  } catch (e) { return toast(e.message, true); }
+  projNames.delete(projKey(p.path));
+  if (p.current) { resetProjectUI(); projectPathNow = ''; }
+  loadHome();
+  toast('已移除失效项目「' + nm + '」');
+}
 async function openProject(p) {
   $('pathInput').value = p.path;
   if (p.current && (p.scan_state === 'scanning' || p.scan_state === 'paused')) { closeHome(); return; }
   showLoad('打开项目…');
   let r = null;
   try { r = await (await postJson('/api/project/open', { path: p.path })).json(); } catch {}
+  if (r && r.missing) {
+    hideLoad();
+    await askDropMissing(p);
+    return;
+  }
   if (r && r.restored) {
     setLoad('载入项目缓存…');
     await syncWorkspace();
@@ -3781,8 +3804,7 @@ async function openProject(p) {
   if (state.detected?.supported) { closeHome(); $('btnScan').click(); }
   else if (state.detected?.engine) closeHome();
 }
-$('homeOpen').onclick = () => { state._homePick = true; openFolder($('homePath').value.trim() || null); };
-$('homeDetect').onclick = async () => {
+$('homeOpen').onclick = () => { state._homePick = true; openFolder($('homePath').value.trim() || null); };$('homeDetect').onclick = async () => {
   const v = $('homePath').value.trim();
   if (!v) return toast('请输入路径', true);
   $('pathInput').value = v;
@@ -3794,6 +3816,7 @@ $('brandHome').onclick = openHome;
 
 // 从后端会话/扫描状态同步工作台（启动恢复与缓存切换共用）
 async function syncWorkspace() {
+  let missing = null;
   try {
     const sess = await (await api('/api/session')).json();
     if (sess.active) {
@@ -3802,15 +3825,19 @@ async function syncWorkspace() {
       $('btnScan').disabled = !sess.supported;
       $('btnModguide').disabled = !sess.supported;
       setProject(sess.path, sess.name, sess.orig_name);
+      if (sess.exists === false) missing = sess;
     }
     const st = await (await api('/api/scan/status')).json();
-    if (st.state === 'idle') return;
-    $('scanProgress').classList.remove('hidden');
-    if (st.asset_count) { renderTypeList(st.type_counts); loadAssets(); $('btnExportAll').disabled = false; $('btnGallery').disabled = false; $('btnKp').disabled = false; }
-    if (st.state === 'running' || st.state === 'paused') { $('btnScan').disabled = st.state === 'running'; pollScan(); }
-    else $('scanProgress').querySelector('.label').textContent = `完成 · ${st.asset_count} 资源`;
-    loadFavorites();
+    if (st.state !== 'idle') {
+      $('scanProgress').classList.remove('hidden');
+      if (st.asset_count) { renderTypeList(st.type_counts); loadAssets(); $('btnExportAll').disabled = false; $('btnGallery').disabled = false; $('btnKp').disabled = false; }
+      if (st.state === 'running' || st.state === 'paused') { $('btnScan').disabled = st.state === 'running'; pollScan(); }
+      else $('scanProgress').querySelector('.label').textContent = `完成 · ${st.asset_count} 资源`;
+      loadFavorites();
+    }
   } catch {}
+  // 恢复出来的项目，磁盘上已经没有了：问一次要不要移除
+  if (missing) await askDropMissing({ path: missing.path, name: missing.name, orig_name: missing.orig_name, current: true });
 }
 
 // 启动时恢复上一次打开的项目

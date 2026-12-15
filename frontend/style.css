@@ -806,6 +806,9 @@ td .name-zh { margin-top: 1px; }
 .st-run i { animation: pulse 1s infinite; }
 .st-pause { color: #ffd166; background: rgba(255, 209, 102, .12); }
 .st-idle { color: var(--dim); background: rgba(139, 145, 156, .12); }
+.st-missing { color: #ff7b72; background: rgba(255, 107, 107, .14); }
+.home-card.missing { border-color: rgba(255, 107, 107, .45); }
+.home-card.missing .hc-name, .home-card.missing .hc-engine, .home-card.missing .hc-path { opacity: .55; }
 @keyframes pulse { 50% { opacity: .3; } }
 .hc-engine { font-size: 12px; color: #7db4ff; }
 .hc-path { font-size: 11px; color: var(--dim); font-family: Consolas, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

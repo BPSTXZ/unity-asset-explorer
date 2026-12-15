@@ -96,6 +96,28 @@ def _norm_path(p: str) -> str:
     return os.path.normpath((p or "").strip().strip('"')).lower()
 
 
+_EXISTS_CACHE: dict[str, tuple[float, bool]] = {}
+
+
+def _path_exists(p: str) -> bool:
+    """路径是否还在（游戏被删 / 移动后用来提示）。5 秒短缓存，避免列项目时反复打慢盘。"""
+    p = (p or "").strip().strip('"')
+    if not p:
+        return False
+    now = time.time()
+    hit = _EXISTS_CACHE.get(p)
+    if hit and now - hit[0] < 5.0:
+        return hit[1]
+    try:
+        ok = os.path.exists(p)
+    except OSError:
+        ok = False
+    if len(_EXISTS_CACHE) > 500:
+        _EXISTS_CACHE.clear()
+    _EXISTS_CACHE[p] = (now, ok)
+    return ok
+
+
 def _load_projects():
     global _projects, _projects_mtime
     try:
@@ -583,6 +605,9 @@ def api_project_open(req: PathReq):
     """打开项目：有清单缓存则即时恢复（免重扫），否则 restored=False 走识别+扫描。"""
     path = req.path.strip().strip('"')
     key = _norm_path(path)
+    if not _path_exists(path):
+        # 游戏本体已被删除 / 移动：别拿旧缓存假装能打开，交给前端问要不要移除
+        return {"restored": False, "missing": True, "path": path}
     cur = _state["scan_path"]
     if cur and _norm_path(cur) == key and _state["assets"]:
         return {"restored": True, "already": True, "asset_count": len(_state["assets"])}
@@ -610,6 +635,7 @@ def api_session():
     _reload_projects_if_stale()
     p = _find_project(path)
     return {"active": True, "path": path,
+            "exists": _path_exists(path),
             "name": (p or {}).get("name") or Path(path).name or path,
             "orig_name": (p or {}).get("orig_name") or Path(path).name or path,
             "engine_label": det.get("engine_label"), "unity_version": det.get("unity_version"),
@@ -634,6 +660,7 @@ def api_projects():
         d.setdefault("orig_name", Path(d.get("path", "")).name or d.get("path", ""))
         d.setdefault("name", d["orig_name"])
         d["current"] = curkey is not None and _norm_path(p.get("path", "")) == curkey
+        d["exists"] = _path_exists(d.get("path", ""))
         if d["current"]:
             if job is not None:
                 st = job.status()
@@ -654,6 +681,29 @@ def api_projects_remove(req: PathReq):
     """从项目中心移除一条历史记录（不清理当前会话）。"""
     _forget_project(req.path)
     return {"removed": True}
+
+
+class ForgetReq(BaseModel):
+    path: str = ""
+    purge: bool = True
+
+
+@app.post("/api/projects/forget")
+def api_projects_forget(req: ForgetReq):
+    """移除一条已失效项目：删注册表记录，并顺手清掉它的扫描清单（缓存目录整个项目级容器不动）。
+
+    只针对「游戏本体已被删除」的场景；当前会话仍由 /api/project/remove 负责释放。
+    """
+    path = (req.path or "").strip().strip('"')
+    if not path:
+        raise HTTPException(400, "未指定项目")
+    _forget_project(path)
+    if req.purge:
+        try:
+            _manifest_file(path).unlink(missing_ok=True)
+        except OSError:
+            pass
+    return {"removed": True, "path": path}
 
 
 @app.post("/api/projects/rename")
