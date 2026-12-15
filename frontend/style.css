@@ -85,6 +85,16 @@ body {
 }
 .proj-remove:hover { color: #ff7b72; background: rgba(255,107,107,.12); border-color: rgba(255,107,107,.4); }
 .proj-remove:active { background: rgba(255,107,107,.22); }
+.proj-edit {
+  flex: none; width: 26px; height: 26px; padding: 0;
+  display: flex; align-items: center; justify-content: center;
+  border-radius: 6px; border: 1px solid transparent; background: transparent;
+  color: var(--dim); font-size: 12px; line-height: 1; cursor: pointer;
+  transition: color .15s, background .15s, border-color .15s;
+}
+.proj-edit:hover { color: var(--accent); background: rgba(88,166,255,.12); border-color: rgba(88,166,255,.4); }
+.proj-edit:active { background: rgba(88,166,255,.22); }
+#projName { cursor: text; }
 #typeList { list-style: none; }
 #typeList li {
   padding: 6px 8px; border-radius: 6px; cursor: pointer;
@@ -775,7 +785,17 @@ td .name-zh { margin-top: 1px; }
 .home-card:hover { transform: translateY(-2px); border-color: var(--accent); box-shadow: 0 8px 28px rgba(0, 0, 0, .35); }
 .home-card.current { border-color: rgba(79, 140, 255, .6); }
 .hc-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.hc-name { font-size: 15px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hc-name { font-size: 15px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: text; }
+.hc-rename {
+  flex: none; width: 22px; height: 22px; padding: 0; margin-left: auto;
+  display: flex; align-items: center; justify-content: center;
+  border-radius: 6px; border: 1px solid transparent; background: transparent;
+  color: var(--dim); font-size: 11px; line-height: 1; cursor: pointer;
+  opacity: .45; transition: opacity .15s, color .15s, background .15s, border-color .15s;
+}
+.home-card:hover .hc-rename { opacity: 1; }
+.hc-rename:hover { color: var(--accent); background: rgba(88,166,255,.12); border-color: rgba(88,166,255,.4); }
+.hc-top .hc-status { flex: none; margin-left: 6px; }
 .hc-status { flex-shrink: 0; display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px; border-radius: 20px; font-size: 11px; }
 .hc-status i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .st-done { color: var(--accent2); background: rgba(62, 207, 142, .12); }

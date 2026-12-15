@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Asset Explorer · 游戏资源提取</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%233780f6'/%3E%3Ctext x='16' y='23' font-size='18' font-family='sans-serif' fill='white' text-anchor='middle'%3EA%3C/text%3E%3C/svg%3E">
-<link rel="stylesheet" href="/style.css?v=59">
+<link rel="stylesheet" href="/style.css?v=61">
 <script type="importmap">
 {
   "imports": {
@@ -34,6 +34,7 @@
   <aside id="sidebar">
     <div id="projRow" class="proj-row hidden">
       <div id="projName" class="proj"></div>
+      <button id="btnRenameProject" class="proj-edit hidden" title="给项目起一个自定义名称">✎</button>
       <button id="btnRemoveProject" class="proj-remove" title="移除项目并清理缓存">✕</button>
     </div>
     <div class="side-title toggle" id="typeTitle"><span class="chev">▾</span>资源类型</div>
@@ -341,6 +342,20 @@
   </div>
 </div>
 
+<div id="nameDialog" class="dialog hidden">
+  <div class="dialog-box">
+    <h3 id="nameDialogTitle">项目名称</h3>
+    <p class="fav-orig">原名：<b id="nameOrig"></b></p>
+    <label>项目显示名（只改这里的叫法，磁盘目录不变）
+      <input id="nameInput" type="text" maxlength="60" placeholder="输入自定义项目名" spellcheck="false">
+    </label>
+    <div class="dialog-btns">
+      <button id="nameReset" class="btn">恢复原名</button>
+      <button id="nameCancel" class="btn">取消</button>
+      <button id="nameConfirm" class="btn primary">保存</button>
+    </div>
+  </div>
+</div>
 <div id="galleryOverlay" class="gallery hidden">
   <div class="gallery-bar">
     <span class="gallery-title">CG 画廊</span>
@@ -477,6 +492,6 @@
 </div>
 
 <div id="toast" class="hidden"></div>
-<script type="module" src="/app.js?v=94"></script>
+<script type="module" src="/app.js?v=95"></script>
 </body>
 </html>

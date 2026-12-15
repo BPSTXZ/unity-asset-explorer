@@ -29,6 +29,22 @@ let partsAid = null, partsTextured = false, partsTimer = null, partsAsset = null
 let curTextured = false, partsPreviewTimer = null;
 let matAid = null, matTextured = true, matAsset = null, matTimer = null, matPickAid = null, matPickMat = null;
 
+// ---------------- 项目自定义名称 ----------------
+// 后端按项目路径存展示名（projects.json 的 name / orig_name），前端缓存一份避免每次识别都回查
+const projNames = new Map();   // 规范化路径 -> { name, orig }
+const projKey = (p) => String(p || '').trim().replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase();
+function projRemember(path, name, orig) {
+  const k = projKey(path);
+  if (!k) return;
+  const base = orig || path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || path;
+  projNames.set(k, { name: (name || base).trim() || base, orig: base });
+}
+function projDisplay(path) {
+  const rec = projNames.get(projKey(path));
+  const base = path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || path;
+  return { name: rec?.name || base, orig: rec?.orig || base };
+}
+
 // ---------------- 视图状态记忆（按项目路径存 localStorage，刷新 / 重开项目后恢复） ----------------
 let projectPathNow = '';   // 当前项目根（切换项目时用来判断是否要重置视图记忆）
 let viewSaveTimer = null;
@@ -260,17 +276,19 @@ function parentOf(p) {
 }
 
 // ---------------- 识别 / 扫描 ----------------
-function setProject(path) {
+function setProject(path, name, orig) {
   const row = $('projRow');
   const norm = (path || '').replace(/[\\/]+$/, '');
   const switched = !!(projectPathNow && norm && norm !== projectPathNow);
   if (norm) projectPathNow = norm;
   if (!path) { row.classList.add('hidden'); return; }
+  if (name) projRemember(path, name, orig);
   const el = $('projName');
-  const name = path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || path;
-  el.textContent = '📦 ' + name;
-  el.title = path;
+  const d = projDisplay(path);
+  el.textContent = '📦 ' + d.name;
+  el.title = (d.name !== d.orig ? `原名：${d.orig}\n` : '') + path + '\n双击或点 ✎ 可自定义项目名';
   row.classList.remove('hidden');
+  $('btnRenameProject').classList.remove('hidden');
   // 换成另一个项目：上一个项目的筛选 / 搜索 / 预览 / 面板都不该跟过来
   if (switched) {
     resetViewMemory();
@@ -371,6 +389,61 @@ $('btnRemoveProject').onclick = async () => {
   resetProjectUI();
   toast('项目已移除，内存已释放');
 };
+
+// ---- 项目自定义名称：弹层编辑，只改展示名，不动磁盘目录 ----
+async function loadProjectNames() {
+  try {
+    const list = await (await api('/api/projects')).json();
+    for (const p of list || []) projRemember(p.path, p.name, p.orig_name);
+    if (projectPathNow) {
+      const d = projDisplay(projectPathNow);
+      setProject(projectPathNow, d.name, d.orig);
+    }
+  } catch {}
+}
+let renameCtx = null;   // { path, after }
+function openNameDialog(o) {
+  renameCtx = { path: o.path || '', after: o.after || null };
+  const d = projDisplay(o.path || '');
+  $('nameDialogTitle').textContent = o.title || '项目名称';
+  $('nameOrig').textContent = d.orig;
+  $('nameInput').value = d.name === d.orig ? '' : d.name;
+  $('nameInput').placeholder = d.orig;
+  $('nameDialog').classList.remove('hidden');
+  setTimeout(() => { $('nameInput').focus(); $('nameInput').select(); }, 0);
+}
+function closeNameDialog() { $('nameDialog').classList.add('hidden'); renameCtx = null; }
+async function submitProjectName(name) {
+  const path = renameCtx?.path || projectPathNow || '';
+  if (!path) { closeNameDialog(); return; }
+  let r;
+  try {
+    r = await (await postJson('/api/projects/rename', { path, name: name || '' })).json();
+  } catch (e) { toast('重命名失败：' + e.message, true); return; }
+  projRemember(path, r.name, r.orig_name);
+  if (projectPathNow && projKey(path) === projKey(projectPathNow)) {
+    setProject(projectPathNow, r.name, r.orig_name);
+  }
+  const after = renameCtx?.after;
+  closeNameDialog();
+  toast(r.name === r.orig_name ? `已恢复原名：${r.name}` : `项目名已改为「${r.name}」`);
+  if (after) after(r);
+  if (home.open) loadHome();
+}
+$('nameConfirm').onclick = () => submitProjectName($('nameInput').value.trim());
+$('nameReset').onclick = () => submitProjectName('');
+$('nameCancel').onclick = closeNameDialog;
+$('nameDialog').onclick = (ev) => { if (ev.target.id === 'nameDialog') closeNameDialog(); };
+$('nameInput').onkeydown = (ev) => {
+  if (ev.key === 'Enter') { ev.preventDefault(); submitProjectName(ev.target.value.trim()); }
+  else if (ev.key === 'Escape') { ev.preventDefault(); closeNameDialog(); }
+};
+$('btnRenameProject').onclick = () => {
+  const path = projectPathNow || state.detected?.root || $('pathInput').value.trim();
+  if (!path) return toast('先识别或打开一个项目', true);
+  openNameDialog({ path, title: '项目名称' });
+};
+$('projName').ondblclick = () => $('btnRenameProject').click();
 function resetProjectUI() {
   clearTimeout(state.scanTimer);
   clearTimeout(state.exportTimer);
@@ -385,6 +458,7 @@ function resetProjectUI() {
   pendingView = null;
   $('pathInput').value = '';
   $('projRow').classList.add('hidden');
+  $('btnRenameProject').classList.add('hidden');
   $('engineBadge').classList.add('hidden');
   $('scanProgress').classList.add('hidden');
   $('btnScanPause').classList.add('hidden');
@@ -3618,7 +3692,7 @@ async function loadHome() {
   const grid = $('homeGrid');
   grid.innerHTML = '';
   const frag = document.createDocumentFragment();
-  for (const p of ps) frag.appendChild(homeCard(p));
+  for (const p of ps) { projRemember(p.path, p.name, p.orig_name); frag.appendChild(homeCard(p)); }
   grid.appendChild(frag);
   clearTimeout(home.timer);
   if (home.open && ps.some(p => p.scan_state === 'scanning')) home.timer = setTimeout(loadHome, 2000);
@@ -3640,8 +3714,11 @@ function homeCard(p) {
     .filter(Boolean).join(' · ');
   const prog = (p.scan_state === 'scanning' && p.total_files)
     ? `<div class="hc-prog"><div class="bar" style="width:${Math.round((p.done_files || 0) / p.total_files * 100)}%"></div></div>` : '';
+  const orig = p.orig_name || p.path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || p.path;
+  const renamed = p.name && p.name !== orig;
   card.innerHTML =
-    `<div class="hc-top"><span class="hc-name" title="${esc(p.path)}">${esc(p.name)}</span>` +
+    `<div class="hc-top"><span class="hc-name" title="${esc(p.path)}${renamed ? esc('\n原名：' + orig) : ''}\n双击可改名">${esc(p.name || orig)}</span>` +
+    `<button class="hc-rename" title="自定义项目名">✎</button>` +
     `<span class="hc-status ${sc}"><i></i>${sz}</span></div>` +
     `<div class="hc-engine">${esc(engine || '未识别引擎')}</div>` +
     `<div class="hc-path" title="${esc(p.path)}">${esc(p.path)}</div>` + prog +
@@ -3649,6 +3726,12 @@ function homeCard(p) {
     `<div class="hc-actions"><button class="btn small primary hc-open">${p.current && p.asset_count ? '继续' : '打开'}</button>` +
     `<button class="btn small ghost hc-del" title="从列表移除">✕</button></div>`;
   card.querySelector('.hc-open').onclick = () => openProject(p);
+  const renameIt = (ev) => {
+    ev.stopPropagation();
+    openNameDialog({ path: p.path, title: '项目名称', after: () => loadHome() });
+  };
+  card.querySelector('.hc-rename').onclick = renameIt;
+  card.querySelector('.hc-name').ondblclick = renameIt;
   card.querySelector('.hc-del').onclick = async (ev) => {
     ev.stopPropagation();
     if (p.current) { $('btnRemoveProject').click(); return; }
@@ -3695,7 +3778,7 @@ async function syncWorkspace() {
       if (sess.engine_label) showEngineBadge(sess);
       $('btnScan').disabled = !sess.supported;
       $('btnModguide').disabled = !sess.supported;
-      setProject(sess.path);
+      setProject(sess.path, sess.name, sess.orig_name);
     }
     const st = await (await api('/api/scan/status')).json();
     if (st.state === 'idle') return;
@@ -3715,4 +3798,5 @@ async function syncWorkspace() {
   openHome();
   syncWorkspace();
   refreshApplied();
+  loadProjectNames();
 })();

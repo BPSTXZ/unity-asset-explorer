@@ -89,6 +89,7 @@ _restore_session()
 PROJECTS_FILE = CACHE_DIR / "projects.json"
 _projects: list[dict] = []
 _proj_lock = threading.Lock()
+_projects_mtime = 0.0
 
 
 def _norm_path(p: str) -> str:
@@ -96,16 +97,31 @@ def _norm_path(p: str) -> str:
 
 
 def _load_projects():
-    global _projects
+    global _projects, _projects_mtime
     try:
         _projects = json.loads(PROJECTS_FILE.read_text(encoding="utf-8")) or []
+        _projects_mtime = PROJECTS_FILE.stat().st_mtime
     except (OSError, ValueError):
         _projects = []
 
 
+def _reload_projects_if_stale():
+    """两个实例（或多次启动）各有一份内存副本，落盘前先按 mtime 对齐，避免覆盖对方的改名。"""
+    try:
+        m = PROJECTS_FILE.stat().st_mtime
+    except OSError:
+        return
+    if m == _projects_mtime:
+        return
+    with _proj_lock:
+        _load_projects()
+
+
 def _save_projects():
+    global _projects_mtime
     try:
         PROJECTS_FILE.write_text(json.dumps(_projects, ensure_ascii=False), encoding="utf-8")
+        _projects_mtime = PROJECTS_FILE.stat().st_mtime
     except OSError:
         pass
 
@@ -121,18 +137,23 @@ def _find_project(path: str) -> dict | None:
 def _upsert_project(path: str, **fields):
     if not path:
         return
+    _reload_projects_if_stale()
     with _proj_lock:
         p = _find_project(path)
         if p is None:
             p = {"path": path, "name": Path(path).name or path,
+                 "orig_name": Path(path).name or path,
                  "scan_state": "idle", "asset_count": 0}
             _projects.append(p)
+        elif not p.get("orig_name"):
+            p["orig_name"] = Path(path).name or path
         p.update(fields)
         p["last_opened"] = time.time()
         _save_projects()
 
 
 def _set_project_scan(path: str, scan_state: str, asset_count: int | None = None):
+    _reload_projects_if_stale()
     with _proj_lock:
         p = _find_project(path)
         if p is None:
@@ -144,6 +165,7 @@ def _set_project_scan(path: str, scan_state: str, asset_count: int | None = None
 
 
 def _forget_project(path: str):
+    _reload_projects_if_stale()
     with _proj_lock:
         key = _norm_path(path)
         _projects[:] = [p for p in _projects if _norm_path(p.get("path", "")) != key]
@@ -332,6 +354,11 @@ def _get_reader(aid: int, deps: bool = False):
 
 class PathReq(BaseModel):
     path: str
+
+
+class RenameReq(BaseModel):
+    path: str = ""
+    name: str = ""
 
 
 class ScanReq(BaseModel):
@@ -580,7 +607,11 @@ def api_session():
     path = _state["scan_path"] or det.get("root")
     if not path:
         return {"active": False}
+    _reload_projects_if_stale()
+    p = _find_project(path)
     return {"active": True, "path": path,
+            "name": (p or {}).get("name") or Path(path).name or path,
+            "orig_name": (p or {}).get("orig_name") or Path(path).name or path,
             "engine_label": det.get("engine_label"), "unity_version": det.get("unity_version"),
             "scripting_backend": det.get("scripting_backend"),
             "asset_file_count": len(det.get("asset_files") or []),
@@ -594,11 +625,14 @@ def api_projects():
     cur = _state["scan_path"] or (_state["detect"] or {}).get("root")
     curkey = _norm_path(cur) if cur else None
     job: ScanJob | None = _state["scan"]
+    _reload_projects_if_stale()
     with _proj_lock:
         items = sorted(_projects, key=lambda p: p.get("last_opened", 0), reverse=True)
     out = []
     for p in items:
         d = dict(p)
+        d.setdefault("orig_name", Path(d.get("path", "")).name or d.get("path", ""))
+        d.setdefault("name", d["orig_name"])
         d["current"] = curkey is not None and _norm_path(p.get("path", "")) == curkey
         if d["current"]:
             if job is not None:
@@ -620,6 +654,30 @@ def api_projects_remove(req: PathReq):
     """从项目中心移除一条历史记录（不清理当前会话）。"""
     _forget_project(req.path)
     return {"removed": True}
+
+
+@app.post("/api/projects/rename")
+def api_projects_rename(req: RenameReq):
+    """自定义项目显示名（只改展示名，不动磁盘目录）。空名或与原名相同则恢复默认。"""
+    path = (req.path or _state["scan_path"] or (_state["detect"] or {}).get("root") or "").strip()
+    if not path:
+        raise HTTPException(400, "未指定项目")
+    orig = Path(path).name or path
+    name = (req.name or "").strip()[:60]
+    if not name or name == orig:
+        name = orig
+    _reload_projects_if_stale()
+    with _proj_lock:
+        p = _find_project(path)
+        if p is None:
+            p = {"path": path, "name": orig, "orig_name": orig,
+                 "scan_state": "idle", "asset_count": 0}
+            _projects.append(p)
+        p.setdefault("orig_name", orig)
+        p["name"] = name
+        _save_projects()
+        out = {"name": p["name"], "orig_name": p["orig_name"], "path": path}
+    return {"ok": True, **out}
 
 
 @app.get("/api/assets")
