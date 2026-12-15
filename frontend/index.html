@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Asset Explorer · 游戏资源提取</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%233780f6'/%3E%3Ctext x='16' y='23' font-size='18' font-family='sans-serif' fill='white' text-anchor='middle'%3EA%3C/text%3E%3C/svg%3E">
-<link rel="stylesheet" href="/style.css?v=63">
+<link rel="stylesheet" href="/style.css?v=64">
 <script type="importmap">
 {
   "imports": {
@@ -276,7 +276,8 @@
 <div id="exportDialog" class="dialog hidden">
   <div class="dialog-box">
     <h3>批量导出</h3>
-    <label class="row">模型格式
+    <div id="exportKinds" class="export-kinds"></div>
+    <label class="row" id="exportFmtRow">模型 / 角色格式
       <span><input type="checkbox" id="fmtGlb"> GLB</span>
       <span><input type="checkbox" id="fmtObj"> OBJ</span>
       <span><input type="checkbox" id="fmt3mf" checked> 3MF（默认）</span>
@@ -291,6 +292,7 @@
       <span><input type="checkbox" id="exportSmooth" checked> 平滑（Loop）</span>
     </label>
     <p class="edit-note">尺寸单位：OBJ / 3MF 为毫米（3MF 原生 mm、Z-up）；GLB 遵循 glTF 规范为米值（1 单位 = 1 米，<code>asset.extras</code> 标注）。细分仅作用于 OBJ / 3MF：低模曲面更圆滑、打印更细腻；取消「平滑」则用线性细分保留棱角（硬表面）。</p>
+    <p id="exportKindNote" class="edit-note hidden">本次选择里没有模型 / 角色资源：图片按 PNG、音频按 WAV/OGG、文本按原后缀、材质与脚本按 JSON 直接导出，下面的格式与细分不生效。</p>
     <div id="exportProgress" class="progress hidden"><div class="bar"></div><span class="label"></span></div>
     <div id="exportRunRow" class="export-run hidden">
       <span id="exportElapsed" class="dim"></span>
@@ -495,6 +497,6 @@
 </div>
 
 <div id="toast" class="hidden"></div>
-<script type="module" src="/app.js?v=97"></script>
+<script type="module" src="/app.js?v=99"></script>
 </body>
 </html>

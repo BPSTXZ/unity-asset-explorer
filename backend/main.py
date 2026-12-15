@@ -399,6 +399,10 @@ class ExportReq(BaseModel):
     edits: dict[str, dict] | None = None
 
 
+class AssetIdsReq(BaseModel):
+    ids: list[int] = []
+
+
 # ---------- 目录浏览（文件夹 / 文件选择） ----------
 
 # 选择器中「资源文件」判定：安卓容器 + Unity bundle + ZIP 系容器 + Unreal/Godot（识别但暂不支持解析）
@@ -1082,6 +1086,63 @@ def _texture_png(data) -> bytes:
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return buf.getvalue()
+
+
+_TEXT_EXT_KNOWN = {"txt", "json", "xml", "csv", "atlas", "bytes", "yaml", "yml", "ini",
+                   "html", "htm", "lua", "js", "ts", "cs", "shader", "asset", "md", "log"}
+
+
+def _raw_text_asset(name: str, content) -> tuple[bytes, str]:
+    """TextAsset 直出：保留原名自带后缀（.atlas / .json…），否则按内容嗅探，最差 .txt。"""
+    if isinstance(content, str):
+        raw = content.encode("utf-8")
+    else:
+        raw = bytes(content or b"")
+    m = re.search(r"\.([A-Za-z0-9]{1,8})$", name or "")
+    if m and m.group(1).lower() in _TEXT_EXT_KNOWN:
+        return raw, "." + m.group(1).lower()
+    head = raw[:400].lstrip()
+    if head[:1] in (b"{", b"["):
+        try:
+            json.loads(raw.decode("utf-8"))
+            return raw, ".json"
+        except Exception:
+            return raw, ".txt"
+    if head[:1] == b"<":
+        return raw, ".xml"
+    if head.startswith(b"PK\x03\x04"):
+        return raw, ".zip"
+    return raw, ".txt"
+
+
+def _audio_bytes(blob: bytes) -> tuple[bytes, str]:
+    """音频直出：已是容器就按容器给后缀，避免把 ogg / fsb 写成 .wav。"""
+    b = bytes(blob or b"")
+    if b[:4] == b"RIFF" and b[8:12] == b"WAVE":
+        return b, ".wav"
+    if b[:4] == b"OggS":
+        return b, ".ogg"
+    if b[:3] == b"FSB":
+        return b, ".fsb"
+    if b[:2] == b"\xff\xfb" or b[:2] == b"\xff\xf3":
+        return b, ".mp3"
+    if b[4:8] == b"ftyp":
+        return b, ".m4a"
+    return b, ".wav"
+
+
+def _font_bytes(blob: bytes) -> tuple[bytes, str]:
+    """字体直出：sfnt / OpenType 给真实后缀，非标准数据才退 .bin。"""
+    b = bytes(blob or b"")
+    if b[:4] in (b"\x00\x01\x00\x00", b"true"):
+        return b, ".ttf"
+    if b[:4] == b"OTTO":
+        return b, ".otf"
+    if b[:4] == b"ttcf":
+        return b, ".ttc"
+    if b[:2] in (b"\x80\x01",):          # Unity 里常见的压缩字体（bitmap/压缩流）
+        return b, ".bin"
+    return b, ".bin"
 
 
 # ---------- 列表缩略图（图片类资源，小尺寸 + 磁盘缓存） ----------
@@ -2601,6 +2662,8 @@ class ExportJob:
         self.errors: list[str] = []
         self.failed: list[int] = []
         self.written: list[str] = []
+        self.by_type: dict[str, int] = {}
+        self.skipped: list[str] = []
         self.started = time.time()
         self.ended: float | None = None
         self._lock = threading.Lock()
@@ -2625,15 +2688,24 @@ class ExportJob:
         return ex, hide, swap
 
     def _write(self, sub: str, name: str, ext: str, content: bytes | str):
+        """按类型分目录写出；文件名保持资源原名，重名才加 (2)(3)，不再挂内部序号。"""
         d = self.out_dir / sub
         d.mkdir(parents=True, exist_ok=True)
-        p = d / f"{_safe_name(name)}_{self.done}{ext}"
+        base = _safe_name(name) or "unnamed"
+        if not ext.startswith("."):
+            ext = "." + ext
+        p = d / f"{base}{ext}"
+        n = 2
+        while p.exists():
+            p = d / f"{base} ({n}){ext}"
+            n += 1
         if isinstance(content, str):
             p.write_text(content, encoding="utf-8")
         else:
             p.write_bytes(content)
         with self._lock:
             self.written.append(str(p))
+            self.by_type[sub] = self.by_type.get(sub, 0) + 1
 
     def _run(self):
         try:
@@ -2713,13 +2785,26 @@ class ExportJob:
                                         json.dumps(humanoid_export(data), ensure_ascii=False,
                                                    indent=2, default=str))
                     elif tname == "AudioClip":
+                        wrote = False
                         for fname, audio in (data.samples or {}).items():
-                            self._write(tname, name, Path(fname).suffix or ".wav", audio)
+                            body, ext = _audio_bytes(audio)
+                            self._write(tname, Path(fname).stem or name, ext, body)
+                            wrote = True
+                        if not wrote:
+                            raw = getattr(data, "m_AudioData", None)
+                            if raw:
+                                body, ext = _audio_bytes(bytes(raw))
+                                self._write(tname, name, ext, body)
+                            else:
+                                with self._lock:
+                                    self.skipped.append(f"{name}: 音频数据无法解码")
                     elif tname == "TextAsset":
                         s = data.m_Script
-                        self._write(tname, name, ".txt", s if isinstance(s, (bytes, str)) else str(s))
+                        body, ext = _raw_text_asset(name, s if isinstance(s, (bytes, str)) else str(s))
+                        self._write(tname, Path(name).stem or name, ext, body)
                     elif tname == "Font":
-                        self._write(tname, name, ".bin", bytes(data.m_FontData))
+                        body, ext = _font_bytes(bytes(data.m_FontData))
+                        self._write(tname, name, ext, body)
                     else:
                         tree = reader.read_typetree()
                         self._write(tname, name, ".json",
@@ -2747,10 +2832,27 @@ class ExportJob:
                     "out_dir": str(self.out_dir), "written_count": len(self.written),
                     "files": [Path(p).name for p in self.written[-300:]],
                     "failed_ids": self.failed[:5000], "failed_count": len(self.failed),
+                    "by_type": dict(self.by_type), "skipped": self.skipped[:50],
                     "elapsed": round(now - self.started, 1),
                     "started_at": self.started,
                     "formats": self.mesh_formats,
                     "subdiv": self.subdiv, "smooth": self.smooth}
+
+
+MODEL_TYPES = ("Mesh", "Character")
+
+
+@app.post("/api/assets/meta")
+def api_assets_meta(req: AssetIdsReq):
+    """批量取 id → {type,name}，导出面板据此判断要不要选模型格式、按类型分组统计。"""
+    items, counts = [], {}
+    for aid in req.ids[:20000]:
+        if not isinstance(aid, int) or aid < 0 or aid >= len(_state["assets"]):
+            continue
+        meta = _state["assets"][aid]
+        items.append({"id": aid, "type": meta["type"], "name": meta["name"]})
+        counts[meta["type"]] = counts.get(meta["type"], 0) + 1
+    return {"items": items, "counts": counts}
 
 
 @app.post("/api/export")
@@ -2761,10 +2863,16 @@ def api_export(req: ExportReq):
         raise HTTPException(409, "已有导出任务进行中")
     if not (req.out_dir or "").strip():
         raise HTTPException(400, "请指定导出目录（不再默认导出到 exports）")
+    # 模型类才需要格式；图片 / 音频 / 文本等都按原格式直出，不强迫选 GLB/3MF
+    fmts = [f for f in (req.mesh_formats or []) if f in ("glb", "obj", "3mf")]
+    has_model = any(0 <= i < len(_state["assets"]) and _state["assets"][i]["type"] in MODEL_TYPES
+                    for i in req.ids)
+    if has_model and not fmts:
+        raise HTTPException(400, "选择里含模型 / 角色，请至少选一种模型格式（GLB / OBJ / 3MF）")
     out = Path(req.out_dir.strip()).expanduser()
-    _state["export"] = ExportJob(req.ids, out, req.mesh_formats, req.subdiv, req.smooth,
+    _state["export"] = ExportJob(req.ids, out, fmts, req.subdiv, req.smooth,
                                  req.part_levels, req.edits)
-    return {"started": True, "out_dir": str(out)}
+    return {"started": True, "out_dir": str(out), "formats": fmts, "has_model": has_model}
 
 
 @app.get("/api/export/status")

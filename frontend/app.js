@@ -2860,6 +2860,38 @@ function applyExportCfg() {
   $('exportSubdiv').value = String(cfg.subdiv || 0);
   $('exportSmooth').checked = cfg.smooth !== false;
 }
+// 非模型资源的直出格式说明（与后端 ExportJob 一一对应）
+const DIRECT_EXPORT_NOTE = {
+  Texture2D: 'PNG', Sprite: 'PNG', Cubemap: 'PNG', AudioClip: 'WAV/OGG',
+  TextAsset: '原后缀', Font: 'TTF/OTF', Material: 'JSON', Shader: 'JSON',
+  MonoBehaviour: 'JSON', ScriptableObject: 'JSON', GameObject: 'JSON',
+  AnimationClip: 'GLB/JSON',
+};
+const MODEL_SET = new Set(['Mesh', 'Character']);
+let exportKinds = { counts: {}, hasModel: false };
+function renderExportKinds() {
+  const c = exportKinds.counts || {};
+  const parts = [];
+  let direct = 0;
+  for (const [t, n] of Object.entries(c)) {
+    if (MODEL_SET.has(t)) parts.push(`${zh(t)} ${n}`);
+    else { parts.push(`${zh(t)} ${n}（${DIRECT_EXPORT_NOTE[t] || '原格式'}）`); direct += n; }
+  }
+  $('exportKinds').innerHTML = parts.length
+    ? `<div class="ek-line"><b>本次选择</b>${parts.map(p => `<span class="ek-chip">${esc(p)}</span>`).join('')}</div>`
+    : '';
+  $('exportKindNote').classList.toggle('hidden', exportKinds.hasModel || !direct);
+  $('exportFmtRow').classList.toggle('dim-row', !exportKinds.hasModel);
+}
+async function loadExportKinds(ids) {
+  exportKinds = { counts: {}, hasModel: false };
+  try {
+    const d = await (await postJson('/api/assets/meta', { ids })).json();
+    exportKinds.counts = d.counts || {};
+    exportKinds.hasModel = Object.keys(exportKinds.counts).some(t => MODEL_SET.has(t));
+  } catch {}
+  renderExportKinds();
+}
 function openExportDialog(ids) {
   state.exportIds = ids;
   $('exportDialog').classList.remove('hidden');
@@ -2871,6 +2903,7 @@ function openExportDialog(ids) {
   $('btnExportStart').textContent = `开始导出 (${ids.length} 项)`;
   applyExportCfg();          // 回填上次用的格式 / 细分
   renderExportHistory();
+  loadExportKinds(ids);
   // 点导出即询问保存位置：直接弹系统原生文件夹对话框，页面不做任何目录 UI
   pickExportDir();
 }
@@ -2920,11 +2953,12 @@ function collectEdits(ids) {
 }
 async function startExport(ids) {
   const formats = exportFormats();
-  if (!formats.length) return toast('请至少选择一种模型格式', true);
   if (!ids.length) return toast('没有需要导出的资源', true);
+  if (!exportKinds.counts || !Object.keys(exportKinds.counts).length) await loadExportKinds(ids);
+  if (exportKinds.hasModel && !formats.length) return toast('选择里有模型 / 角色，请至少选一种模型格式（GLB / OBJ / 3MF）', true);
   // 保存位置一律由系统文件夹对话框给出（本次导出没选过就先弹）
   const outDir = lastExportDir || await pickExportDir();
-  if (!outDir) return;
+  if (!outDir) return toast('未选择导出目录，已取消本次导出', true);
   saveExportCfg();
   state.exportIds = ids;
   try {
@@ -2941,7 +2975,7 @@ async function startExport(ids) {
     $('exportProgress').querySelector('.bar').style.width = '0%';
     $('exportProgress').querySelector('.label').textContent = `0/${ids.length}`;
     $('exportRunRow').classList.remove('hidden');
-    toast('导出开始 → ' + d.out_dir);
+    toast(d.has_model ? '导出开始 → ' + d.out_dir : '按原格式直出 → ' + d.out_dir);
     pollExport();
   } catch (e) { toast(e.message, true); }
 }
@@ -2987,10 +3021,14 @@ function finishExport(st) {
   $('exportRunRow').classList.add('hidden');
   const label = st.state === 'done' ? '导出完成'
     : st.state === 'cancelled' ? '已取消导出' : '导出失败';
+  const byType = Object.entries(st.by_type || {})
+    .sort((a, b) => b[1] - a[1])
+    .map(([t, n]) => `${zh(t)} ${n}`).join(' · ');
   $('exportSummary').innerHTML =
     `<div class="ex-line ${st.state === 'done' ? 'ok' : 'warn'}">${label}：${st.written_count} 个文件` +
     (st.failed_count ? ` · 失败 ${st.failed_count} 项` : '') +
     ` · 用时 ${fmtDur(st.elapsed)}</div>` +
+    (byType ? `<div class="ex-kinds">${esc(byType)}</div>` : '') +
     `<div class="ex-dir" title="${esc(st.out_dir || '')}">${esc(st.out_dir || '')}</div>`;
   const files = st.files || [];
   $('exportFiles').innerHTML = files.slice(-8).map(f => `<div>${esc(f)}</div>`).join('') +
