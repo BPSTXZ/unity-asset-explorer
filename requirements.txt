@@ -4,3 +4,4 @@ UnityPy>=1.25
 Pillow
 python-multipart
 dnfile
+repak>=0.3.4

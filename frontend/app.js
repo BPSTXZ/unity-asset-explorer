@@ -10,6 +10,22 @@ const TYPE_ZH = {
   AudioClip: '音频片段', Material: '材质', Shader: '着色器', TextAsset: '文本资源',
   Font: '字体', Cubemap: '立方体贴图', VideoClip: '视频片段',
   MonoBehaviour: '脚本组件', ScriptableObject: '配置对象', GameObject: '游戏对象',
+  // ---- Unreal ----
+  StaticMesh: '静态网格', SkeletalMesh: '骨骼网格', Skeleton: '骨架',
+  PhysicsAsset: '物理资产', AnimSequence: '动画序列', AnimMontage: '动画蒙太奇',
+  AnimBlueprint: '动画蓝图', BlendSpace: '混合空间', PoseAsset: '姿态资产',
+  TextureCube: '立方体贴图', Texture2DArray: '贴图数组', VolumeTexture: '体积贴图',
+  TextureRenderTarget2D: '渲染目标贴图', SoundWave: '音频波形', SoundCue: '音频混合',
+  SoundAttenuation: '音频衰减', MaterialInstance: '材质实例',
+  MaterialFunction: '材质函数', MaterialParameterCollection: '材质参数集',
+  Blueprint: '蓝图', WidgetBlueprint: '控件蓝图', DataTable: '数据表',
+  CurveTable: '曲线表', StringTable: '字符串表', DataAsset: '数据资产',
+  FontFace: '字体资源', ParticleSystem: '粒子系统', NiagaraSystem: 'Niagara 特效',
+  LevelSequence: '关卡序列', Level: '关卡', PhysicalMaterial: '物理材质',
+  CurveFloat: '浮点曲线', CurveVector: '向量曲线', CurveLinearColor: '颜色曲线',
+  LandscapeLayerInfoObject: '地形图层信息', Landscape: '地形', ReverbEffect: '混响效果',
+  SoundClass: '音频分类', SoundMix: '音频混音', UserWidget: '控件', FoliageType: '植被类型',
+  Other: '其他',
 };
 const zh = (t) => TYPE_ZH[t] || t;
 const IMAGE_TYPES = ['Texture2D', 'Sprite', 'Cubemap'];
@@ -22,7 +38,7 @@ const state = {
   sortKey: null, sortDir: 1, thumbs: false,
   selected: new Set(), current: null, scanTimer: null, exportTimer: null, exportIds: [],
   favMode: false, favType: null, favorites: [], favIds: new Set(), favPending: null, favRenameKey: null,
-  charParts: {}, meshSubdiv: new Map(), materials: {},
+  charParts: {}, meshSubdiv: new Map(), materials: {}, ueKey: '',
 };
 
 let partsAid = null, partsTextured = false, partsTimer = null, partsAsset = null;
@@ -330,7 +346,15 @@ $('btnDetect').onclick = doDetect;
 
 $('btnScan').onclick = async () => {
   try {
-    await postJson('/api/scan', {});
+    const body = {};
+    const isUE = state.detected?.engine === 'unreal';
+    if (isUE && state.detected?.encrypted && !state.detected?.has_key && !state.ueKey) {
+      const key = prompt('这个 Unreal 项目的 pak 是加密的。\n请粘贴 AES 密钥（64 位十六进制）；点取消则不提供：');
+      if (key && key.trim()) { state.ueKey = key.trim(); }
+    }
+    if (isUE && state.ueKey) body.aes_key = state.ueKey;
+    const r = await postJson('/api/scan', body);
+    if (r?.need_key) toast('未提供 AES 密钥：加密的 pak 会读不出来（可重新识别并输入密钥）', true);
     $('btnScan').disabled = true;
     $('scanProgress').classList.remove('hidden');
     state.selected.clear();
@@ -366,6 +390,7 @@ function pollScan() {
     $('btnScan').disabled = false;
     if (st.state === 'error') return toast('扫描出错: ' + st.error, true);
     p.querySelector('.label').textContent = `完成 · ${st.asset_count} 资源`;
+    if (st.notes?.length) toast(st.notes.join('；'), true);
     renderTypeList(st.type_counts);
     loadAssets();
     loadFavorites();
@@ -2780,6 +2805,16 @@ async function showPreview(a) {
   }
   showPreviewLoading('加载中…');
   try {
+    if (a.engine === 'unreal') {
+      const text = await (await api(`/api/preview/${a.id}`)).text();
+      if (token !== previewToken) return;
+      const pre = document.createElement('pre');
+      pre.textContent = text;
+      $('previewBody').innerHTML = '';
+      $('previewBody').appendChild(pre);
+      hidePreviewLoading();
+      return;
+    }
     if (a.type === 'Mesh' || a.type === 'Character') return await showMeshPreview(a, token);
     if (a.type === 'AnimationClip') return await showAnimPreview(a, token);
     destroyViewerCanvas();
@@ -2868,26 +2903,35 @@ const DIRECT_EXPORT_NOTE = {
   AnimationClip: 'GLB/JSON',
 };
 const MODEL_SET = new Set(['Mesh', 'Character']);
-let exportKinds = { counts: {}, hasModel: false };
+const UE_DIRECT = '原包(uasset/uexp/ubulk)';
+let exportKinds = { counts: {}, hasModel: false, engine: 'unity' };
 function renderExportKinds() {
   const c = exportKinds.counts || {};
+  const ue = exportKinds.engine === 'unreal';
   const parts = [];
   let direct = 0;
   for (const [t, n] of Object.entries(c)) {
     if (MODEL_SET.has(t)) parts.push(`${zh(t)} ${n}`);
-    else { parts.push(`${zh(t)} ${n}（${DIRECT_EXPORT_NOTE[t] || '原格式'}）`); direct += n; }
+    else { parts.push(`${zh(t)} ${n}（${ue ? UE_DIRECT : (DIRECT_EXPORT_NOTE[t] || '原格式')}）`); direct += n; }
   }
   $('exportKinds').innerHTML = parts.length
     ? `<div class="ek-line"><b>本次选择</b>${parts.map(p => `<span class="ek-chip">${esc(p)}</span>`).join('')}</div>`
     : '';
+  if (ue) {
+    $('exportKindNote').textContent = 'Unreal 资源按原包导出：uasset 连同同名的 uexp / ubulk 一起写出，可直接用 UAssetGUI / FModel / UModel 打开；下面的模型格式与细分只对 Unity 模型有效。';
+    $('exportKindNote').classList.remove('hidden');
+    $('exportFmtRow').classList.add('dim-row');
+    return;
+  }
   $('exportKindNote').classList.toggle('hidden', exportKinds.hasModel || !direct);
   $('exportFmtRow').classList.toggle('dim-row', !exportKinds.hasModel);
 }
 async function loadExportKinds(ids) {
-  exportKinds = { counts: {}, hasModel: false };
+  exportKinds = { counts: {}, hasModel: false, engine: 'unity' };
   try {
     const d = await (await postJson('/api/assets/meta', { ids })).json();
     exportKinds.counts = d.counts || {};
+    exportKinds.engine = d.engine || 'unity';
     exportKinds.hasModel = Object.keys(exportKinds.counts).some(t => MODEL_SET.has(t));
   } catch {}
   renderExportKinds();

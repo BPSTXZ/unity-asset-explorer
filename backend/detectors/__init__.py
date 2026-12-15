@@ -120,15 +120,36 @@ def detect_unity(root: Path) -> dict | None:
 
 
 def detect_unreal(root: Path) -> dict | None:
-    paks = list(root.rglob("*.pak")) + list(root.rglob("*.utoc"))
+    paks: list[Path] = []
+    paks_dir = root / "Content" / "Paks"
+    if paks_dir.is_dir():
+        paks = sorted([f for f in paks_dir.iterdir()
+                       if f.suffix.lower() in (".pak", ".utoc", ".ucas") and f.is_file()])
+    if not paks:
+        paks = sorted(root.rglob("*.pak")) + sorted(root.rglob("*.utoc"))
     if not paks:
         return None
+    # 侧载工程识别：无 .pak 只有零散 uasset 时也当 UE 项（P1 再支持散包）
+    engine_hint = ""
+    bv = root / "Engine" / "Build" / "Build.version"
+    if bv.is_file():
+        try:
+            import json as _json
+            d = _json.loads(bv.read_text(encoding="utf-8"))
+            engine_hint = f"UE{d.get('MajorVersion', '')}.{d.get('MinorVersion', '')}"
+        except Exception:
+            pass
+    notes = ["Unreal 支持为只读模式：浏览清单 / 预览属性 / 原包直接导出，不做写回"]
+    if any(p.suffix.lower() == ".utoc" for p in paks):
+        notes.append("检测到 IoStore 容器（.utoc/.ucas），当前优先读传统 .pak")
     return {
         "engine": "unreal",
-        "engine_label": "Unreal Engine",
-        "confidence": "medium",
+        "engine_label": "Unreal Engine" + (f" · {engine_hint}" if engine_hint else ""),
+        "confidence": "high",
+        "unreal_version": engine_hint,
         "asset_files": [str(p) for p in paks[:200]],
-        "notes": ["Unreal 解析适配器尚未接入（规划中：CUE4Parse CLI）"],
+        "paks": [str(p) for p in paks[:200]],
+        "notes": notes,
     }
 
 
@@ -197,8 +218,9 @@ def detect(path: str) -> dict:
         if suf in (".pak", ".utoc", ".ucas"):
             return {
                 "engine": "unreal", "engine_label": "Unreal Engine", "confidence": "medium",
-                "root": str(root), "asset_files": [str(root)], "supported": False,
-                "notes": ["Unreal 解析适配器尚未接入（规划中：CUE4Parse CLI）"],
+                "root": str(root), "asset_files": [str(root)], "paks": [str(root)],
+                "supported": True,
+                "notes": ["单 pak 模式：只读"],
             }
         if suf == ".pck":
             return {
@@ -211,6 +233,6 @@ def detect(path: str) -> dict:
         r = fn(root)
         if r:
             r["root"] = str(root)
-            r["supported"] = r["engine"] == "unity"
+            r["supported"] = r["engine"] in ("unity", "unreal")
             return r
     return {"engine": None, "error": "未能识别引擎（未发现 Unity/Unreal/Godot 特征文件）"}

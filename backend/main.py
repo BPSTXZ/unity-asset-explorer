@@ -31,6 +31,11 @@ from .exporters.character import (character_to_glb, mesh_to_glb_textured, charac
 from .exporters.model3d import (glb_to_3mf, glb_to_obj, glb_world_meshes, meshes_to_glb,
                                 obj_text_to_mm, plan_subdiv, subdivide_meshes)
 from .exporters.glb_merge import merge_glb
+from .ue.index import UEScanJob, get_saved_key as ue_saved_key
+from .ue.pak import (PakSet as UEPakSet, find_paks as ue_find_paks,
+                     oodle_path as ue_oodle_path, probe_paks as ue_probe_paks)
+from .ue.uasset import parse_uasset as ue_parse_uasset
+from .ue.exporter import UEExportJob
 from .paths import CACHE_DIR, EXPORT_DIR, FRONTEND_DIR
 from . import glossary
 from . import translate
@@ -53,22 +58,33 @@ async def no_cache_frontend(request, call_next):
 
 _state = {
     "detect": None,
-    "scan": None,          # ScanJob
+    "pending": None,       # 刚识别但尚未扫描的项目（不覆盖当前项目的识别信息）
+    "scan": None,          # ScanJob（Unity）/ UEScanJob（Unreal）
     "scan_path": None,     # 当前资源项目路径
     "assets": [],          # 扫描清单快照（仅元数据）
     "export": None,        # ExportJob
     "keyparam_job": None,  # KeyParamJob
     "keyparams": [],       # 关键参数识别结果
+    "mode": "unity",       # unity | unreal
+    "ue_key": "",          # 当前 UE 项目用到的 AES 密钥（仅内存）
 }
 
 SESSION_FILE = CACHE_DIR / "session.json"
+
+
+def _is_unreal() -> bool:
+    """当前是否 UE 项目：以最近一次识别结果为准，失败再退回模式标记。"""
+    eng = (_state["detect"] or {}).get("engine")
+    if eng:
+        return eng == "unreal"
+    return _state["mode"] == "unreal"
 
 
 def _save_session():
     try:
         SESSION_FILE.write_text(json.dumps(
             {"detect": _state["detect"], "scan_path": _state["scan_path"],
-             "assets": _state["assets"]}, ensure_ascii=False), encoding="utf-8")
+             "mode": _state["mode"], "assets": _state["assets"]}, ensure_ascii=False), encoding="utf-8")
     except OSError:
         pass
 
@@ -78,6 +94,7 @@ def _restore_session():
         d = json.loads(SESSION_FILE.read_text(encoding="utf-8"))
         _state["detect"] = d.get("detect")
         _state["scan_path"] = d.get("scan_path")
+        _state["mode"] = d.get("mode") or "unity"
         _state["assets"] = d.get("assets") or []
     except (OSError, ValueError):
         pass
@@ -386,6 +403,7 @@ class RenameReq(BaseModel):
 class ScanReq(BaseModel):
     path: str | None = None
     files: list[str] | None = None
+    aes_key: str = ""          # Unreal 加密 pak 的 AES-256 密钥（64 位十六进制）
 
 
 class ExportReq(BaseModel):
@@ -397,6 +415,7 @@ class ExportReq(BaseModel):
     part_levels: dict[str, int] | None = None  # 角色部件级细分 {"cab:pid": 等级}，优先于 subdiv
     # 预览里的可见性/材质改动，按资源 id 传：{"<aid>": {"exclude": [...部件id], "hide": [...材质id], "swap": {材质id: {id, name}}}}
     edits: dict[str, dict] | None = None
+    ue_json: bool = False   # UE：同时导出包头解析的 JSON 附带说明
 
 
 class AssetIdsReq(BaseModel):
@@ -452,10 +471,31 @@ def api_fs_list(path: str | None = None, all: bool = True):
 
 @app.post("/api/detect")
 def api_detect(req: PathReq):
-    result = detect(req.path.strip().strip('"'))
-    _state["detect"] = result
+    raw = req.path.strip().strip('"')
+    result = detect(raw)
+    _state["pending"] = result
+    cur = _state["scan_path"]
+    same = cur and _norm_path(cur) == _norm_path(result.get("root") or raw)
+    if same or not cur:
+        _state["detect"] = result
+    if result.get("engine") == "unreal":
+        # UE 项目：补上 pak 列表、已保存的密钥与容器探测结果，供前端提示
+        paks = ue_find_paks(result.get("root") or raw)
+        result["paks"] = paks
+        saved = ue_saved_key(result.get("root") or raw)
+        result["has_key"] = bool(saved)
+        result["oodle"] = bool(ue_oodle_path())
+        if saved:
+            _state["ue_key"] = saved
+        probe = ue_probe_paks(paks[:8], saved)
+        result["pak_ok"] = probe["ok"]
+        result["pak_error"] = probe["error"]
+        result["encrypted"] = probe["encrypted"]
+        result["pak_versions"] = probe["versions"]
+        if probe["error"]:
+            result.setdefault("notes", []).append(probe["error"])
     if result.get("engine"):
-        _upsert_project(result.get("root") or req.path,
+        _upsert_project(result.get("root") or raw,
                         engine=result.get("engine"), engine_label=result.get("engine_label"),
                         unity_version=result.get("unity_version"),
                         scripting_backend=result.get("scripting_backend"),
@@ -468,21 +508,41 @@ def api_detect(req: PathReq):
 def api_scan(req: ScanReq):
     files = req.files
     if not files:
-        det = _state["detect"]
+        det = _state["pending"] or _state["detect"]
         if req.path:
             det = detect(req.path.strip().strip('"'))
             _state["detect"] = det
+            _state["pending"] = det
+        else:
+            _state["detect"] = det
+            _state["pending"] = det
         if not det or not det.get("asset_files"):
             raise HTTPException(400, "请先识别引擎或指定资源文件")
+        if det.get("engine") == "unreal":
+            root = det.get("root") or req.path or ""
+            key = (req.aes_key or "").strip() or ue_saved_key(root)
+            _state["ue_key"] = key
+            _state["mode"] = "unreal"
+            _state["scan"] = UEScanJob(root, key)
+            _state["assets"] = []
+            _state["scan_path"] = root
+            _upsert_project(root, scan_state="scanning", asset_count=0)
+            return {"started": True, "total_files": 0, "engine": "unreal",
+                    "need_key": bool(det.get("encrypted")) and not key,
+                    "pak_versions": det.get("pak_versions") or [],
+                    "oodle": bool(ue_oodle_path())}
         if det.get("engine") != "unity":
             raise HTTPException(400, f"暂不支持 {det.get('engine_label')} 的解析")
         files = det["asset_files"]
+    _state["mode"] = "unity"
+    _state["detect"] = det
+    _state["pending"] = None
     _state["scan"] = ScanJob(files)
     _state["assets"] = []
     if req.files:
         _state["scan_path"] = req.path or str(Path(files[0]).parent)
     else:
-        _state["scan_path"] = (_state["detect"] or {}).get("root") or req.path
+        _state["scan_path"] = (det or {}).get("root") or req.path
     _upsert_project(_state["scan_path"], scan_state="scanning", asset_count=0)
     with _env_lock:
         _env_cache.clear()
@@ -512,7 +572,8 @@ def api_scan_status():
     if st["state"] == "done" and not getattr(job, "_session_saved", False):
         job._session_saved = True
         _save_session()
-        _save_manifest()
+        if _state["mode"] == "unity":
+            _save_manifest()
     return st
 
 
@@ -614,6 +675,11 @@ def api_project_open(req: PathReq):
         return {"restored": False, "missing": True, "path": path}
     cur = _state["scan_path"]
     if cur and _norm_path(cur) == key and _state["assets"]:
+        mf = _load_manifest(path) or {}
+        if not _state["detect"] or _norm_path((_state["detect"] or {}).get("root") or "") != key:
+            _state["detect"] = mf.get("detect")
+        _state["mode"] = "unreal" if (_state["detect"] or {}).get("engine") == "unreal" else "unity"
+        _state["pending"] = None
         return {"restored": True, "already": True, "asset_count": len(_state["assets"])}
     mf = _load_manifest(path)
     if mf and mf.get("assets"):
@@ -621,6 +687,8 @@ def api_project_open(req: PathReq):
         _state["detect"] = mf.get("detect")
         _state["scan_path"] = mf.get("scan_path") or path
         _state["assets"] = mf.get("assets") or []
+        _state["mode"] = "unreal" if (_state["detect"] or {}).get("engine") == "unreal" else "unity"
+        _state["pending"] = None
         _upsert_project(_state["scan_path"], scan_state="done", asset_count=len(_state["assets"]))
         _save_session()
         return {"restored": True, "asset_count": len(_state["assets"])}
@@ -642,10 +710,13 @@ def api_session():
             "exists": _path_exists(path),
             "name": (p or {}).get("name") or Path(path).name or path,
             "orig_name": (p or {}).get("orig_name") or Path(path).name or path,
+            "engine": det.get("engine") or _state["mode"],
             "engine_label": det.get("engine_label"), "unity_version": det.get("unity_version"),
             "scripting_backend": det.get("scripting_backend"),
             "asset_file_count": len(det.get("asset_files") or []),
             "supported": det.get("supported", False),
+            "oodle": bool(ue_oodle_path()),
+            "has_key": bool(_state["ue_key"]),
             "asset_count": len(_state["assets"])}
 
 
@@ -1148,9 +1219,24 @@ def _font_bytes(blob: bytes) -> tuple[bytes, str]:
 # ---------- 列表缩略图（图片类资源，小尺寸 + 磁盘缓存） ----------
 
 IMAGE_TYPES = ("Texture2D", "Sprite", "Cubemap")
+UE_IMAGE_TYPES = ("Texture2D", "TextureCube", "Texture2DArray", "VolumeTexture")
 THUMB_DIR = CACHE_DIR / "thumbs"
 THUMB_DIR.mkdir(exist_ok=True)
 _thumb_sem = threading.Semaphore(3)  # 限制并发解码，避免滚动时内存尖峰
+
+
+def _ue_placeholder_png(text: str, w: int = 256, h: int = 128) -> bytes:
+    """UE 资源暂未接入解码时的占位图（P1 换真实贴图）。"""
+    from PIL import Image, ImageDraw
+    img = Image.new("RGB", (w, h), (34, 37, 43))
+    d = ImageDraw.Draw(img)
+    d.rectangle([0, 0, w - 1, h - 1], outline=(70, 76, 88))
+    lines = text.split("\n")
+    for i, ln in enumerate(lines):
+        d.text((12, 14 + i * 18), ln, fill=(150, 158, 172))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
 
 
 @app.get("/api/thumbnail/{aid}")
@@ -1158,6 +1244,10 @@ def api_thumbnail(aid: int):
     if aid < 0 or aid >= len(_state["assets"]):
         raise HTTPException(404, "资源不存在，请先扫描")
     meta = _state["assets"][aid]
+    if _is_unreal():
+        if meta["type"] not in UE_IMAGE_TYPES:
+            raise HTTPException(400, "非图片资源")
+        return Response(_ue_placeholder_png("UE " + meta["type"], 64, 64), media_type="image/png")
     if meta["type"] not in IMAGE_TYPES:
         raise HTTPException(400, "非图片资源")
     key = hashlib.md5(_asset_key(meta).encode("utf-8")).hexdigest()[:16]
@@ -1294,6 +1384,45 @@ def _subdiv_preview_glb(aid: int, subdiv: int, smooth: bool, part_levels, build_
     return out
 
 
+def _ue_preview(aid: int, tname: str):
+    """UE 资源预览（P0）：返回包结构摘要文本；贴图/音频解码在 P1 接入。"""
+    meta = _state["assets"][aid]
+    extra = meta.get("extra") or {}
+    entry = extra.get("entry") or ""
+    lines = [
+        f"类型：{tname}（UE 类 {extra.get('class', '?')}）· 所在 pak：{meta.get('file')}",
+        f"包路径：{entry}",
+    ]
+    paks = (_state["detect"] or {}).get("paks") or []
+    if not paks and _state["scan_path"]:
+        paks = ue_find_paks(_state["scan_path"])
+    try:
+        ps = UEPakSet(paks, _state["ue_key"])
+        data = ps.read(entry)
+        info = ue_parse_uasset(data, with_names=True)
+        lines += [
+            "",
+            f"大小：{len(data)} 字节 · 引擎版本：{info['engine']}",
+            f"名称表：{info['name_count']} 项 · 导入表：{info['import_count']} 项 · 导出表：{info['export_count']} 项",
+            "",
+            "【导出对象】",
+            f"  {info['primary_export'] or '(无)'} : {info['class']}",
+        ]
+        imps = info.get("imports") or []
+        if imps:
+            lines += ["", "【依赖（导入表前 20 项）】"]
+            for imp in imps[:20]:
+                lines.append(f"  {imp['class_package']}.{imp['name']}  ← {imp['class']}")
+        names = info.get("names") or []
+        if names:
+            lines += ["", "【名称表前 40 项】", "  " + ", ".join(names[:40])]
+        lines += ["", "说明：P0 只读模式。贴图 / 音频 / 模型的可视化解码与 GLB 导出在下一阶段接入，"]
+        lines.append("      当前可直接「导出选中的资源」把原包（uasset + uexp + ubulk）取出来。")
+    except Exception as e:
+        lines += ["", f"读取包信息失败：{e}"]
+    return Response("\n".join(lines), media_type="text/plain; charset=utf-8")
+
+
 @app.get("/api/preview/{aid}")
 def api_preview(aid: int, refresh: bool = False, textured: bool = False, exclude: str = "",
                 subdiv: int = 0, smooth: bool = True, part_levels: str = "",
@@ -1301,6 +1430,8 @@ def api_preview(aid: int, refresh: bool = False, textured: bool = False, exclude
     if aid < 0 or aid >= len(_state["assets"]):
         raise HTTPException(404, "资源不存在，请先扫描")
     tname = _state["assets"][aid]["type"]
+    if _is_unreal():
+        return _ue_preview(aid, tname)
     deps = textured and tname in ("Mesh", "Character")
     meta, reader = _get_reader(aid, deps=deps)
     cache_key = CACHE_DIR / f"{aid}_{reader.path_id}"
@@ -2840,6 +2971,7 @@ class ExportJob:
 
 
 MODEL_TYPES = ("Mesh", "Character")
+UE_MODEL_TYPES = ("StaticMesh", "SkeletalMesh")
 
 
 @app.post("/api/assets/meta")
@@ -2852,7 +2984,7 @@ def api_assets_meta(req: AssetIdsReq):
         meta = _state["assets"][aid]
         items.append({"id": aid, "type": meta["type"], "name": meta["name"]})
         counts[meta["type"]] = counts.get(meta["type"], 0) + 1
-    return {"items": items, "counts": counts}
+    return {"items": items, "counts": counts, "engine": "unreal" if _is_unreal() else "unity"}
 
 
 @app.post("/api/export")
@@ -2863,6 +2995,17 @@ def api_export(req: ExportReq):
         raise HTTPException(409, "已有导出任务进行中")
     if not (req.out_dir or "").strip():
         raise HTTPException(400, "请指定导出目录（不再默认导出到 exports）")
+    if _is_unreal():
+        out = Path(req.out_dir.strip()).expanduser()
+        paks = (_state["detect"] or {}).get("paks") or ue_find_paks(_state["scan_path"] or "")
+        if not paks:
+            raise HTTPException(400, "当前 UE 项目没有可用 pak")
+        ue_has_model = any(0 <= i < len(_state["assets"]) and _state["assets"][i]["type"] in UE_MODEL_TYPES
+                           for i in req.ids)
+        _state["export"] = UEExportJob(req.ids, out, _state["assets"], paks,
+                                       _state["ue_key"], with_json=bool(req.ue_json))
+        return {"started": True, "out_dir": str(out), "formats": ["raw"],
+                "has_model": ue_has_model, "engine": "unreal"}
     # 模型类才需要格式；图片 / 音频 / 文本等都按原格式直出，不强迫选 GLB/3MF
     fmts = [f for f in (req.mesh_formats or []) if f in ("glb", "obj", "3mf")]
     has_model = any(0 <= i < len(_state["assets"]) and _state["assets"][i]["type"] in MODEL_TYPES
