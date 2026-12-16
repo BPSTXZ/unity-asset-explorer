@@ -501,6 +501,7 @@ def api_detect(req: PathReq):
                         unity_version=result.get("unity_version"),
                         scripting_backend=result.get("scripting_backend"),
                         supported=result.get("supported", False),
+                        container_files=result.get("container_files") or [],
                         asset_file_count=len(result.get("asset_files") or []))
     return result
 
@@ -596,17 +597,13 @@ def api_scan_resume():
     return {"state": job.state}
 
 
-def _clear_preview_caches():
-    """预览 PNG/GLB/缩略图按 aid 命名，跨项目会串，切换/移除时清理。"""
-    try:
-        for p in CACHE_DIR.glob("*.png"):
-            p.unlink(missing_ok=True)
-        for p in CACHE_DIR.glob("*.glb"):
-            p.unlink(missing_ok=True)
-    except OSError:
-        pass
-    shutil.rmtree(CACHE_DIR / "thumbs", ignore_errors=True)
-    (CACHE_DIR / "thumbs").mkdir(exist_ok=True)
+def _clear_preview_caches(path: str = ""):
+    """清预览缓存。给了 path 只清该项目的 previews/<指纹>；不给则清全部项目。"""
+    if path:
+        shutil.rmtree(PREVIEW_DIR / _proj_tag(path), ignore_errors=True)
+        return
+    shutil.rmtree(PREVIEW_DIR, ignore_errors=True)
+    PREVIEW_DIR.mkdir(exist_ok=True)
 
 
 def _release_current():
@@ -629,32 +626,32 @@ def _release_current():
         KEYPARAMS_FILE.unlink(missing_ok=True)
     except OSError:
         pass
-    _clear_preview_caches()
+    # 预览缓存已按项目分目录，切项目不再删除（下次回来直接复用），只清内存
     gc.collect()
 
 
 @app.post("/api/project/remove")
 def api_project_remove():
-    """移除当前项目：停止任务、清清单与该项目缓存（manifest/容器），保留其它项目与收藏。"""
+    """移除当前项目：停止任务、清清单与该项目缓存（manifest/容器/预览），保留其它项目与收藏。"""
     path = _state["scan_path"] or (_state["detect"] or {}).get("root")
     det = _state["detect"]
     _release_current()
     _state.update(detect=None, scan_path=None, assets=[])
-    _clear_disk_caches(det)
+    _clear_disk_caches(det, path)
     if path:
         _manifest_file(path).unlink(missing_ok=True)
     _forget_project(path)
     return {"removed": True}
 
 
-def _clear_disk_caches(det=None):
-    """删除可再生缓存：预览/缩略图、解包容器（按项目 scoped）、会话；保留收藏与其它项目。"""
-    _clear_preview_caches()
+def _clear_disk_caches(det=None, path: str = ""):
+    """删除可再生缓存：该项目预览、该项目解包容器、会话；保留收藏与其它项目。"""
+    _clear_preview_caches(path)
     containers = CACHE_DIR / "containers"
     if det and det.get("container_files"):
         for c in det["container_files"]:
             shutil.rmtree(containers / Path(c).stem, ignore_errors=True)
-    else:
+    elif not path:
         shutil.rmtree(containers, ignore_errors=True)
         if containers.exists():  # 句柄延迟释放时重试
             gc.collect()
@@ -1223,6 +1220,29 @@ IMAGE_TYPES = ("Texture2D", "Sprite", "Cubemap")
 UE_IMAGE_TYPES = ("Texture2D", "TextureCube", "Texture2DArray", "VolumeTexture")
 THUMB_DIR = CACHE_DIR / "thumbs"
 THUMB_DIR.mkdir(exist_ok=True)
+# 预览 PNG / GLB 按项目分目录：文件名里的 aid 只在当前项目内唯一，混在一起会串项目
+PREVIEW_DIR = CACHE_DIR / "previews"
+PREVIEW_DIR.mkdir(exist_ok=True)
+
+
+def _proj_tag(path: str = "") -> str:
+    """项目指纹（与扫描清单同一套 md5 规则），用于给缓存目录分空间。"""
+    p = (path or _state.get("scan_path") or (_state.get("detect") or {}).get("root") or "").strip()
+    return hashlib.md5(_norm_path(p).encode("utf-8")).hexdigest()[:16] if p else "_shared"
+
+
+def _preview_dir(path: str = "") -> Path:
+    d = PREVIEW_DIR / _proj_tag(path)
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+# 旧版本把预览 PNG/GLB 直接扔在 .cache 根目录（跨项目同名会串），启动时清一次
+try:
+    for _legacy in list(CACHE_DIR.glob("*.png")) + list(CACHE_DIR.glob("*.glb")):
+        _legacy.unlink(missing_ok=True)
+except OSError:
+    pass
 _thumb_sem = threading.Semaphore(3)  # 限制并发解码，避免滚动时内存尖峰
 
 
@@ -1502,7 +1522,7 @@ def api_preview(aid: int, refresh: bool = False, textured: bool = False, exclude
         return _ue_preview(aid, tname)
     deps = textured and tname in ("Mesh", "Character")
     meta, reader = _get_reader(aid, deps=deps)
-    cache_key = CACHE_DIR / f"{aid}_{reader.path_id}"
+    cache_key = _preview_dir() / f"{aid}_{reader.path_id}"
     try:
         data = reader.read()
     except Exception as e:
@@ -1529,7 +1549,7 @@ def api_preview(aid: int, refresh: bool = False, textured: bool = False, exclude
         if base:
             return Response(base, media_type="model/gltf-binary")
         if textured:
-            tex = CACHE_DIR / f"{aid}_{reader.path_id}_tex.glb"
+            tex = _preview_dir() / f"{aid}_{reader.path_id}_tex.glb"
             if refresh or not tex.exists():
                 try:
                     tex.write_bytes(mesh_to_glb_textured(_load_env_deps(meta["file_path"]), reader))
@@ -1555,7 +1575,7 @@ def api_preview(aid: int, refresh: bool = False, textured: bool = False, exclude
         if base:
             return Response(base, media_type="model/gltf-binary")
         suffix = "_tex.glb" if textured else "_plain.glb"
-        glb = CACHE_DIR / f"{aid}_{reader.path_id}{_exclude_tag(ex)}{_mat_tag(mhide, mswap)}{suffix}"
+        glb = _preview_dir() / f"{aid}_{reader.path_id}{_exclude_tag(ex)}{_mat_tag(mhide, mswap)}{suffix}"
         if refresh or not glb.exists():
             glb.write_bytes(build_char())
         return FileResponse(glb, media_type="model/gltf-binary")
@@ -2002,7 +2022,7 @@ def api_character_anim(aid: int, clip: int, textured: bool = False,
                                    exclude=ex, mat_hide=mhide, mat_swap=_swap_readers(mswap))
             return respond(glb, pl)
         suffix = "_tex" if textured else "_plain"
-        cache = (CACHE_DIR /
+        cache = (_preview_dir() /
                  f"{aid}_{reader.path_id}_anim{clip}{_exclude_tag(ex)}{_mat_tag(mhide, mswap)}{suffix}.glb")
         if refresh or not cache.exists():
             cache.write_bytes(character_to_glb(env, reader, textured=textured, clip=clip_data,
@@ -3159,25 +3179,19 @@ def _path_usage(p: Path) -> tuple[int, int]:
 
 
 def _cache_categories():
-    pn, pb = 0, 0
-    for pat in ("*.glb", "*.png"):
-        for f in CACHE_DIR.glob(pat):
-            pn += 1
-            try:
-                pb += f.stat().st_size
-            except OSError:
-                pass
+    pn, pb = _path_usage(PREVIEW_DIR)
     cats = [
         {"key": "preview", "name": "预览缓存（模型 / 贴图）", "files": pn, "size": pb,
-         "path": str(CACHE_DIR), "hint": "预览时生成的 GLB / PNG，删除后下次预览重新生成"},
+         "path": str(PREVIEW_DIR), "hint": "按项目分目录存放的 GLB / PNG，清掉后下次预览重新生成"},
         {"key": "thumbs", "name": "列表缩略图", "files": 0, "size": 0,
-         "path": str(THUMB_DIR), "hint": "列表缩略图缓存，删除后按需重新生成"},
+         "path": str(THUMB_DIR), "hint": "按资源完整路径生成，多个项目共用；删除后按需重建"},
         {"key": "clipmatch", "name": "动画匹配结果", "files": 0, "size": 0,
          "path": str(CLIPMATCH_DIR), "hint": "兼容动画检索结果，删除后需重新检索"},
         {"key": "containers", "name": "APK / OBB 解包容器", "files": 0, "size": 0,
          "path": str(CACHE_DIR / "containers"), "hint": "解包出的游戏数据，删除后重新打开项目会再解包"},
-        {"key": "manifests", "name": "扫描清单", "files": 0, "size": 0,
-         "path": str(MANIFEST_DIR), "hint": "资源清单，删除后需要重新扫描该项目"},
+        {"key": "manifests", "name": "扫描清单（全部项目）", "files": 0, "size": 0,
+         "path": str(MANIFEST_DIR),
+         "hint": "所有项目的资源清单，删除后每个项目都要重新扫描；只清一个项目请用上方「按项目清理」"},
         {"key": "orig_backup", "name": "原文件备份（用于一键还原）", "files": 0, "size": 0,
          "path": str(CACHE_DIR / "orig_backup"), "hint": "参数改动前的原 bundle 备份，删除后无法再一键还原", "danger": True},
     ]
@@ -3186,16 +3200,114 @@ def _cache_categories():
     return cats
 
 
+def _manifest_files_for(path: str) -> list[Path]:
+    """一个项目可能有两种清单：Unity 版 <md5>.json、UE 版 ue_<md5>.json。"""
+    h = hashlib.md5(_norm_path(path).encode("utf-8")).hexdigest()[:16]
+    h2 = hashlib.md5(str(Path(path)).lower().encode("utf-8")).hexdigest()[:16]
+    return [p for p in {MANIFEST_DIR / f"{h}.json", MANIFEST_DIR / f"ue_{h}.json",
+                        MANIFEST_DIR / f"ue_{h2}.json"} if p.exists()]
+
+
+def _cache_projects():
+    """按项目列出可独立清理的缓存（清单 + 预览 + 容器）。"""
+    _reload_projects_if_stale()
+    cur = _norm_path(_state["scan_path"] or (_state["detect"] or {}).get("root") or "")
+    out = []
+    for p in list(_projects):
+        path = p.get("path") or ""
+        if not path:
+            continue
+        mf = _manifest_files_for(path)
+        msize = mfiles = 0
+        det = None
+        for f in mf:
+            n, b = _path_usage(f)
+            mfiles += n
+            msize += b
+        pv = PREVIEW_DIR / _proj_tag(path)
+        pn, pb = _path_usage(pv) if pv.exists() else (0, 0)
+        csize = ccount = 0
+        if p.get("container_files"):
+            for c in p["container_files"]:
+                n, b = _path_usage(CACHE_DIR / "containers" / Path(c).stem)
+                ccount += n
+                csize += b
+        out.append({
+            "path": path, "name": p.get("name") or Path(path).name or path,
+            "engine": p.get("engine") or "",
+            "is_current": bool(cur) and _norm_path(path) == cur,
+            "exists": _path_exists(path),
+            "manifest_files": mfiles, "manifest_size": msize,
+            "preview_files": pn, "preview_size": pb,
+            "container_files": ccount, "container_size": csize,
+            "total_size": msize + pb + csize,
+        })
+    out.sort(key=lambda x: (not x["is_current"], -x["total_size"]))
+    return out
+
+
 @app.get("/api/cache/info")
 def api_cache_info():
     cats = _cache_categories()
     tn, tb = _path_usage(CACHE_DIR)
-    return {"categories": cats, "dir": str(CACHE_DIR),
+    return {"categories": cats, "projects": _cache_projects(), "dir": str(CACHE_DIR),
             "total": {"files": tn, "size": tb}}
 
 
 class CacheCleanReq(BaseModel):
     scopes: list[str] = []
+
+
+class CacheProjectCleanReq(BaseModel):
+    path: str
+    scopes: list[str] = ["manifest", "preview", "containers"]
+
+
+@app.post("/api/cache/clean_project")
+def api_cache_clean_project(req: CacheProjectCleanReq):
+    """只清一个项目的缓存：扫描清单 / 预览 / 解包容器。其它项目与收藏不受影响。"""
+    path = (req.path or "").strip().strip('"')
+    if not path:
+        raise HTTPException(400, "缺少项目路径")
+    scopes = {s for s in (req.scopes or ["manifest", "preview", "containers"])}
+    freed = files = 0
+    detail: dict[str, int] = {}
+    if "manifest" in scopes:
+        n = b = 0
+        for f in _manifest_files_for(path):
+            pn, pb = _path_usage(f)
+            f.unlink(missing_ok=True)
+            n += pn
+            b += pb
+        detail["manifest"] = b
+        freed += b
+        files += n
+    if "preview" in scopes:
+        pv = PREVIEW_DIR / _proj_tag(path)
+        pn, pb = _path_usage(pv) if pv.exists() else (0, 0)
+        shutil.rmtree(pv, ignore_errors=True)
+        detail["preview"] = pb
+        freed += pb
+        files += pn
+    if "containers" in scopes:
+        proj = _find_project(path) or {}
+        containers = CACHE_DIR / "containers"
+        cn = cb = 0
+        for c in (proj.get("container_files") or []):
+            d = containers / Path(c).stem
+            n, b = _path_usage(d) if d.exists() else (0, 0)
+            shutil.rmtree(d, ignore_errors=True)
+            cn += n
+            cb += b
+        detail["containers"] = cb
+        freed += cb
+        files += cn
+    # 清单被删且正是当前项目：内存里的清单也清掉，避免“缓存已删但还能用”的错觉
+    if "manifest" in scopes and _norm_path(path) == _norm_path(_state["scan_path"] or ""):
+        _state["assets"] = []
+        _state["scan"] = None
+    return {"freed": freed, "removed": files, "detail": detail, "scopes": sorted(scopes),
+            "info": api_cache_info()}
 
 
 @app.post("/api/cache/clean")
@@ -3206,14 +3318,8 @@ def api_cache_clean(req: CacheCleanReq):
         raise HTTPException(400, "未选择要清理的缓存")
     freed = files = 0
     if "preview" in scopes:
-        for pat in ("*.glb", "*.png"):
-            for f in CACHE_DIR.glob(pat):
-                try:
-                    freed += f.stat().st_size
-                    f.unlink()
-                    files += 1
-                except OSError:
-                    pass
+        freed, files = _path_usage(PREVIEW_DIR)
+        _clear_preview_caches()
     for key in scopes:
         if key == "preview":
             continue

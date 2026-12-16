@@ -533,6 +533,17 @@ td .name-zh { margin-top: 1px; }
 .cache-hint { font-size: 10.5px; color: var(--dim); }
 .cache-size { text-align: right; font-size: 12px; color: var(--text); display: flex; flex-direction: column; flex-shrink: 0; min-width: 78px; }
 .cache-size i { font-size: 10px; color: var(--dim); font-style: normal; }
+.cache-sub { font-size: 11.5px; color: var(--dim); margin: 12px 0 6px; letter-spacing: .3px; }
+.cache-sub:first-of-type { margin-top: 4px; }
+.cache-projects { display: flex; flex-direction: column; gap: 4px; max-height: 230px; overflow-y: auto; padding-right: 6px; }
+.cache-proj { display: flex; align-items: center; gap: 8px; padding: 7px 9px; border-radius: 6px; background: var(--panel2); }
+.cache-proj.current { box-shadow: inset 0 0 0 1px var(--accent); }
+.cache-proj.missing .cache-name { color: var(--dim); }
+.cache-proj .cache-name { flex: 1; min-width: 0; }
+.cache-proj .cache-name b { font-weight: 500; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
+.cache-proj .cache-hint { font-size: 10.5px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
+.cache-proj .btn { flex-shrink: 0; }
+.cache-proj .cache-size { min-width: 70px; }
 .dialog-btns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
 #texReset { margin-right: auto; }
 

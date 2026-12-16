@@ -3148,6 +3148,7 @@ async function refreshCacheInfo() {
 function renderCacheInfo(info) {
   $('cacheTotal').innerHTML =
     `目录 <code>${esc(info.dir)}</code><br>共占用 <b>${fmtSize(info.total.size)}</b> · ${info.total.files} 个文件`;
+  renderCacheProjects(info.projects || []);
   const box = $('cacheList');
   box.innerHTML = '';
   for (const c of info.categories) {
@@ -3159,6 +3160,58 @@ function renderCacheInfo(info) {
       `<span class="cache-size">${empty ? '—' : fmtSize(c.size)}<i>${c.files} 个</i></span>`;
     box.appendChild(row);
   }
+}
+// 按项目清理：每个项目一行，只删自己的清单 / 预览 / 容器
+function renderCacheProjects(projects) {
+  const box = $('cacheProjects');
+  if (!box) return;
+  box.innerHTML = '';
+  if (!projects.length) {
+    box.innerHTML = '<div class="parts-empty">还没有项目缓存</div>';
+    return;
+  }
+  for (const p of projects) {
+    const row = document.createElement('div');
+    row.className = 'cache-proj' + (p.is_current ? ' current' : '') + (p.exists ? '' : ' missing');
+    const parts = [];
+    if (p.manifest_files) parts.push(`清单 ${fmtSize(p.manifest_size)}`);
+    if (p.preview_files) parts.push(`预览 ${fmtSize(p.preview_size)}`);
+    if (p.container_files) parts.push(`解包 ${fmtSize(p.container_size)}`);
+    row.innerHTML = `<span class="cache-name"><b>${esc(p.name)}${p.is_current ? ' · 当前' : ''}</b>` +
+      `<span class="cache-hint">${esc(p.path)}${p.exists ? '' : '（资源已不存在）'}</span></span>` +
+      `<span class="cache-size">${p.total_size ? fmtSize(p.total_size) : '—'}` +
+      `<i>${parts.length ? parts.join(' · ') : '无缓存'}</i></span>`;
+    const b = document.createElement('button');
+    b.className = 'btn small';
+    b.textContent = '清理';
+    b.disabled = !p.manifest_files && !p.preview_files && !p.container_files;
+    b.onclick = async () => {
+      const warn = p.manifest_files ? '\n扫描清单也会删除，下次打开该项目需重新扫描。' : '';
+      if (!confirm(`清理项目缓存？\n${p.name}\n${p.path}${warn}\n\n其它项目的缓存与收藏不受影响。`)) return;
+      b.disabled = true;
+      try {
+        const d = await (await postJson('/api/cache/clean_project', { path: p.path })).json();
+        renderCacheInfo(d.info);
+        toast(`已清理 ${d.removed} 个文件，释放 ${fmtSize(d.freed)}`);
+        if (p.is_current) refreshAfterProjectCacheClean();
+      } catch (e) { toast('清理失败：' + e.message, true); b.disabled = false; }
+    };
+    row.appendChild(b);
+    box.appendChild(row);
+  }
+}
+// 当前项目清单被清后：资源列表要回到“未扫描”，否则界面还在展示内存里的旧清单
+async function refreshAfterProjectCacheClean() {
+  try {
+    const s = await (await api('/api/session')).json();
+    if (!s.active) return;
+    if (!s.asset_count) {
+      state.current = null;
+      if (typeof openHome === 'function') openHome();
+    } else {
+      await loadAssets();
+    }
+  } catch (e) { /* 忽略：界面保持原样 */ }
 }
 $('btnCache').onclick = openCacheDialog;
 $('btnCacheClose').onclick = () => $('cacheDialog').classList.add('hidden');
