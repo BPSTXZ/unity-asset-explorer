@@ -548,6 +548,7 @@ td .name-zh { margin-top: 1px; }
 #texReset { margin-right: auto; }
 
 .folder-box { width: 560px; }
+#cacheDialog .dialog-box { width: 780px; max-width: 94vw; }
 .folder-bar { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; }
 .folder-path {
   flex: 1; font-size: 12px; color: var(--dim); overflow: hidden;
