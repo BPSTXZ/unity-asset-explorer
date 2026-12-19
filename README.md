@@ -138,8 +138,8 @@ exports/                   导出结果（含 _modified 修改后 bundle）
 - 全站释义接口：`POST /api/zh`（`{names: [...], online: false}` → `{zh: {原名: 中文}}`，单次最多 800 个名，默认离线）供前端按需批量取词；`/api/assets`、`/api/gallery`、`/api/character_clips/{aid}`、`/api/character_binds/{aid}`、`/api/favorites`、`/api/link_favorites` 在返回条目上直接附 `zh`（列表类 `allow_online=False`，避免额度消耗），`_name_zh` / `explain_asset` 都有进程内缓存。
 - 材质贴图：外部 PPtr 依赖递归加载（`AssetBundle.m_Dependencies`），还原跨 bundle 的正确材质。
 - APK / OBB：ZIP 解出 `assets/bin/Data` 与 `StreamingAssets/aa` 的 bundle；UnityFS 魔数的 OBB 原地直读。
-- 扫描 / 导出 / 动画匹配均为后台线程 + 进度轮询，不阻塞界面；刷新页面可恢复会话。
-- 项目中心 + 免重扫：项目历史与识别状态持久化（`.cache/projects.json`）；扫描清单按项目写 `.cache/manifests/`，`/api/project/open` 有缓存即时恢复；解包容器按项目隔离，移除只清自身。
+- 扫描 / 导出 / 动画匹配均为后台线程 + 进度轮询，不阻塞界面；刷新页面可恢复会话（会话只记项目定位，清单从 `manifests/` 读）。
+- 项目中心 + 免重扫：项目历史与识别状态持久化（`.cache/projects-<实例>.json`，如 `projects-p8765.json`）；扫描清单按项目写 `.cache/manifests/`，`/api/project/open` 有缓存即时恢复；解包容器按项目隔离，移除只清自身。
 - 动画手动绑定：绑定关系按角色稳定键存 `.cache/char_binds.json`（跨会话 / 重扫后解析回当前 aid）；匹配结果缓存 `.cache/clipmatch/`，自动匹配按需触发、二次即时。
 - 性能按需：列表缩略图默认关闭、打开项目加载遮罩、重操作（自动匹配 / 关键参数 / 在线翻译）显式按钮触发。
 - 缩略图 / CG 画廊：小尺寸磁盘缓存 + 懒加载 + 并发解码限制，控制内存占用。
@@ -151,9 +151,20 @@ exports/                   导出结果（含 _modified 修改后 bundle）
 - 修改指南分析：挖掘代码字符串匹配货币 / 存档框架 / 作弊关键词；**作弊触发**用 [dnfile](https://github.com/malwarefrank/dnfile) 解析 .NET 元数据（TypeDef/MethodDef/MemberRef）与方法 IL（call/callvirt/ldstr 等），按声明类归组作弊方法、由 `AddListener`+`get_onClick` 判定 UI 按钮触发，再按 MonoBehaviour 的 `m_Script` PPtr（经 SerializedFile `externals` 解析 FileID）反查承载 GameObject 与场景、激活态。报告与笔记按项目存 `.cache/modguide/`。仅 Mono 后端可做触发分析；IL2CPP / 容器解包不含托管代码时降级为关键词提示。
 - PyInstaller 单文件打包：收集 UnityPy C 扩展与 archspec 数据文件，区分只读资源与可写数据目录。
 
+## 性能与缓存（正确性 / 体积 / 并发）
+
+- **列表排序走后端**：`/api/assets` 新增 `sort`（`name` / `size` / `type`）与 `dir`（`1` 升序 / `-1` 降序），先对整套筛选结果排序再分页；前端只取当前页（`offset / limit`），不再把几十万条元数据一次性拉到浏览器，排序也不会只作用于当前页。大列表的排序结果按「清单代 + 键 + 方向 + 筛选条件」缓存最近 3 组，翻页不重复排序。
+- **列表索引**：按类型建立 `type → [下标]` 索引，搜索用小写 `name\0container` 数组（清单超过 40 万条时不建该数组，改为现算以控内存）；清单换代（重扫 / 换项目）时自动失效。
+- **扫描并发**：`ScanJob` 用 `ThreadPoolExecutor` 做文件级并发（默认 `min(6, CPU-1)`，可用 `AE_SCAN_WORKERS` 覆盖），结果按文件原顺序合并，资源 id 与列表顺序保持稳定；`/api/scan/status` 额外返回 `workers`。实测 19 个 bundle / 38432 条资源约 4 秒。
+- **清单瘦身（v2）**：清单改为列式存储 + 字符串字典（`type / file / file_path / cab` 重复值只存一份），`{"v":2, cols, dicts, rows}`；读取兼容旧格式（整份 dict 数组），打开旧项目时后台自动转存 v2。实测 38k 资源清单 11MB → 2.6MB，551k 资源 258MB → 92MB。
+- **会话不再内联清单**：`session-<实例>.json` 只存 `detect / scan_path / mode`，清单统一由 `manifests/` 提供（旧会话里内联的数百 MB 资源数组会被忽略）。重启后 Unity / Unreal 项目分别从 `<md5>.json` 与 `ue_<md5>.json` 自动恢复。
+- **缓存版本前缀**：预览缓存 `previews/v1/<项目指纹>/`、缩略图 `thumbs/v1/<前两位>/`。改了解码或材质逻辑只需 bump `PREVIEW_CACHE_VERSION` / `THUMB_CACHE_VERSION`，旧图自动失效，不必让用户手动清缓存；旧版无版本目录在启动时清理。
+- **预览缓存容量上限 + LRU**：默认 5GB（`GET /api/cache/info` 返回 `preview_budget {used, budget}`，`POST /api/cache/budget {preview_budget_mb}` 可调，存在 `.cache/settings.json`）。超过上限时按 mtime 从旧到新淘汰到 90%；命中缓存时轻量 touch（10 分钟内不重复写盘）。
+- **多实例隔离**：项目列表与会话按实例分文件（`projects-p8799.json` / `projects-p8765.json`，优先读 `AE_INSTANCE`，否则取 `--port`，都没有则为 `default`），同一份 `.cache` 同时跑多个端口时不再互相覆盖项目列表；首次启动从旧的共享 `projects.json` / `session.json` 复制迁移。
+
 ## 后续优化方向（Roadmap）
 
 - Unreal 适配器（封装 [CUE4Parse CLI](https://github.com/joric/CUE4Parse.CLI) / [FModelCLI](https://github.com/Herselfta/FModelCLI)）、Godot 适配器
 - 资源去重（哈希）、AES 加密 bundle 密钥管理、导出预设（Blender / Unity 回导）
-- 大批量扫描的多进程加速
+- 大批量扫描的多进程加速（当前已做线程级并发；进程级可进一步绕开 GIL）
 - Spine 骨骼动画 CG 播放（部分游戏 CG 为 Spine 动画而非静图）

@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import string
+import sys
 import tempfile
 import threading
 import time
@@ -69,7 +70,37 @@ _state = {
     "ue_key": "",          # 当前 UE 项目用到的 AES 密钥（仅内存）
 }
 
-SESSION_FILE = CACHE_DIR / "session.json"
+def _instance_tag() -> str:
+    """实例标识：同一份 .cache 被多个端口同时跑时，项目列表与会话各存各的，避免互相覆盖。"""
+    tag = (os.environ.get("AE_INSTANCE") or "").strip()
+    if tag:
+        return re.sub(r"[^0-9A-Za-z_-]", "", tag) or "custom"
+    argv = sys.argv[1:]
+    port = ""
+    for i, a in enumerate(argv):
+        if a in ("--port", "-p") and i + 1 < len(argv):
+            port = argv[i + 1]
+        elif a.startswith("--port="):
+            port = a.split("=", 1)[1]
+    return f"p{port}" if port.isdigit() else "default"
+
+
+INSTANCE = _instance_tag()
+
+
+def _instance_file(name: str) -> Path:
+    """按实例分文件；首次启动时从旧版共享文件迁移过来（复制，不删原文件）。"""
+    p = CACHE_DIR / f"{name}-{INSTANCE}.json"
+    legacy = CACHE_DIR / f"{name}.json"
+    if not p.exists() and legacy.exists():
+        try:
+            p.write_bytes(legacy.read_bytes())
+        except OSError:
+            pass
+    return p
+
+
+SESSION_FILE = _instance_file("session")
 
 
 def _is_unreal() -> bool:
@@ -81,10 +112,11 @@ def _is_unreal() -> bool:
 
 
 def _save_session():
+    """只存“上次打开哪个项目 / 识别结果”，资源清单交给 manifests，别把几十万条资源塞进会话。"""
     try:
         SESSION_FILE.write_text(json.dumps(
             {"detect": _state["detect"], "scan_path": _state["scan_path"],
-             "mode": _state["mode"], "assets": _state["assets"]}, ensure_ascii=False), encoding="utf-8")
+             "mode": _state["mode"], "saved_at": time.time()}, ensure_ascii=False), encoding="utf-8")
     except OSError:
         pass
 
@@ -95,15 +127,27 @@ def _restore_session():
         _state["detect"] = d.get("detect")
         _state["scan_path"] = d.get("scan_path")
         _state["mode"] = d.get("mode") or "unity"
-        _state["assets"] = d.get("assets") or []
+        if isinstance(d.get("assets"), list):        # 旧版会话里可能内联着清单，忽略
+            _state["assets"] = []
     except (OSError, ValueError):
         pass
+    # 清单从 manifests 读（旧版会话内联 assets，体积可达数百 MB）
+    if _state["scan_path"] and not _state["assets"]:
+        mf = _load_manifest(_state["scan_path"])
+        if mf and mf.get("assets"):
+            _state["assets"] = mf["assets"]
+            if not _state["detect"]:
+                _state["detect"] = mf.get("detect")
+        elif not mf:
+            ua = _load_ue_saved_assets(_state["scan_path"])
+            if ua:
+                _state["assets"] = ua
 
 
-_restore_session()
+# _restore_session() 在清单读写函数定义之后调用（见 _load_manifest 之后）
 
 # ---------- 项目历史（项目中心初始界面：已打开过的项目 + 识别状态） ----------
-PROJECTS_FILE = CACHE_DIR / "projects.json"
+PROJECTS_FILE = _instance_file("projects")
 _projects: list[dict] = []
 _proj_lock = threading.Lock()
 _projects_mtime = 0.0
@@ -234,26 +278,104 @@ def _manifest_file(path: str) -> Path:
     return MANIFEST_DIR / (hashlib.md5(_norm_path(path).encode("utf-8")).hexdigest()[:16] + ".json")
 
 
-def _save_manifest():
-    if not _state["scan_path"] or not _state["assets"]:
+# 清单 v2：列式 + 字符串字典（同一 bundle 路径重复几十万次，字典化后体积约为旧的 1/5）
+MANIFEST_VERSION = 2
+MANIFEST_COLS = ["id", "type", "name", "path_id", "file", "file_path", "cab",
+                 "container", "size", "extra", "zh"]
+MANIFEST_DICT_COLS = ("type", "file", "file_path", "cab")
+_MANIFEST_DEFAULTS = {"id": 0, "type": "", "name": "", "path_id": 0, "file": "",
+                      "file_path": "", "cab": "", "container": "", "size": 0,
+                      "extra": None, "zh": None}
+
+
+def _save_manifest(path: str | None = None, assets: list | None = None):
+    path = path or _state["scan_path"]
+    assets = assets if assets is not None else _state["assets"]
+    if not path or not assets:
         return
     try:
         counts: dict[str, int] = {}
-        for a in _state["assets"]:
+        dicts: dict[str, list] = {c: [] for c in MANIFEST_DICT_COLS}
+        maps: dict[str, dict] = {c: {} for c in MANIFEST_DICT_COLS}
+        rows = []
+        for a in assets:
             counts[a["type"]] = counts.get(a["type"], 0) + 1
-        _manifest_file(_state["scan_path"]).write_text(json.dumps({
-            "detect": _state["detect"], "scan_path": _state["scan_path"],
-            "assets": _state["assets"], "type_counts": counts,
-            "saved_at": time.time()}, ensure_ascii=False), encoding="utf-8")
+            row = []
+            for c in MANIFEST_COLS:
+                v = a.get(c)
+                if c in dicts:
+                    s = "" if v is None else str(v)
+                    m = maps[c]
+                    idx = m.get(s)
+                    if idx is None:
+                        idx = m[s] = len(dicts[c])
+                        dicts[c].append(s)
+                    row.append(idx)
+                else:
+                    row.append(v)
+            more = {k: v for k, v in a.items() if k not in MANIFEST_COLS}
+            if more:
+                row.append(more)
+            rows.append(row)
+        payload = {"v": MANIFEST_VERSION, "detect": _state["detect"], "scan_path": path,
+                   "cols": MANIFEST_COLS, "dicts": dicts, "rows": rows,
+                   "type_counts": counts, "saved_at": time.time()}
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        _manifest_file(path).write_text(raw, encoding="utf-8")
     except OSError:
         pass
 
 
+def _decode_manifest(d: dict) -> list[dict]:
+    """v2 列式 → 资源字典列表；旧格式（assets 数组）原样返回。"""
+    if d.get("v") != MANIFEST_VERSION:
+        return d.get("assets") or []
+    cols = d.get("cols") or MANIFEST_COLS
+    dicts = d.get("dicts") or {}
+    out = []
+    for row in d.get("rows") or []:
+        a = {}
+        for i, c in enumerate(cols):
+            v = row[i] if i < len(row) else _MANIFEST_DEFAULTS.get(c)
+            if c in MANIFEST_DICT_COLS:
+                lst = dicts.get(c) or []
+                v = lst[v] if isinstance(v, int) and 0 <= v < len(lst) else ""
+            a[c] = v
+        if len(row) > len(cols) and isinstance(row[len(cols)], dict):
+            a.update(row[len(cols)])
+        if not a.get("extra"):
+            a["extra"] = {}
+        out.append(a)
+    return out
+
+
 def _load_manifest(path: str) -> dict | None:
     try:
-        return json.loads(_manifest_file(path).read_text(encoding="utf-8"))
+        d = json.loads(_manifest_file(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+    if isinstance(d, dict) and d.get("v") == MANIFEST_VERSION:
+        d["assets"] = _decode_manifest(d)
+        d.pop("rows", None)
+        d.pop("dicts", None)
+    elif isinstance(d, dict):
+        d["_legacy"] = True      # 旧格式（整份 dict 数组），打开时顺手转存成 v2 列式
+    return d
+
+
+def _load_ue_saved_assets(path: str) -> list[dict] | None:
+    """UE 项目用它自己的 ue_<hash>.json 清单恢复（与 Unity 的 <hash>.json 分开）。"""
+    try:
+        from .ue.index import load_manifest as ue_load_manifest
+        paks = ue_find_paks(path)
+        if not paks:
+            return None
+        return ue_load_manifest(path, paks) or None
+    except Exception:
+        return None
+
+
+_restore_session()
 
 
 # ---------- 收藏（别名仅用于个人辨识，与原命名分离，不参与任何解析/导出） ----------
@@ -601,9 +723,10 @@ def _clear_preview_caches(path: str = ""):
     """清预览缓存。给了 path 只清该项目的 previews/<指纹>；不给则清全部项目。"""
     if path:
         shutil.rmtree(PREVIEW_DIR / _proj_tag(path), ignore_errors=True)
-        return
-    shutil.rmtree(PREVIEW_DIR, ignore_errors=True)
-    PREVIEW_DIR.mkdir(exist_ok=True)
+    else:
+        shutil.rmtree(PREVIEW_DIR, ignore_errors=True)
+        PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
+    globals()["_preview_bytes"] = -1
 
 
 def _release_current():
@@ -663,6 +786,18 @@ def _clear_disk_caches(det=None, path: str = ""):
         pass
 
 
+def _load_ue_saved_assets(path: str) -> list[dict] | None:
+    """UE 项目用它自己的 ue_<hash>.json 清单恢复（与 Unity 的 <hash>.json 分开）。"""
+    try:
+        from .ue.index import load_manifest as ue_load_manifest
+        paks = ue_find_paks(path)
+        if not paks:
+            return None
+        return ue_load_manifest(path, paks) or None
+    except Exception:
+        return None
+
+
 @app.post("/api/project/open")
 def api_project_open(req: PathReq):
     """打开项目：有清单缓存则即时恢复（免重扫），否则 restored=False 走识别+扫描。"""
@@ -678,6 +813,9 @@ def api_project_open(req: PathReq):
             _state["detect"] = mf.get("detect")
         _state["mode"] = "unreal" if (_state["detect"] or {}).get("engine") == "unreal" else "unity"
         _state["pending"] = None
+        if mf.get("_legacy"):
+            threading.Thread(target=_save_manifest,
+                             args=(_state["scan_path"], list(_state["assets"])), daemon=True).start()
         return {"restored": True, "already": True, "asset_count": len(_state["assets"])}
     mf = _load_manifest(path)
     if mf and mf.get("assets"):
@@ -689,10 +827,21 @@ def api_project_open(req: PathReq):
         _state["pending"] = None
         _upsert_project(_state["scan_path"], scan_state="done", asset_count=len(_state["assets"]))
         _save_session()
+        if mf.get("_legacy"):
+            threading.Thread(target=_save_manifest, args=(_state["scan_path"], list(_state["assets"])), daemon=True).start()   # 旧清单转存 v2（体积约 1/5）
         return {"restored": True, "asset_count": len(_state["assets"])}
     if cur and _norm_path(cur) != key:
         _release_current()
         _state.update(detect=None, scan_path=None, assets=[])
+    # Unity 清单没有；若是 UE 项目，用 ue_<hash>.json 清单恢复（免重扫；Unity 目录没有 pak，直接跳过）
+    ua = _load_ue_saved_assets(path)
+    if ua:
+        d = detect(path)
+        _state.update(detect=d, scan_path=path, assets=ua, pending=None, mode="unreal")
+        _state["ue_key"] = ue_saved_key(path)
+        _upsert_project(path, scan_state="done", asset_count=len(ua))
+        _save_session()
+        return {"restored": True, "asset_count": len(ua), "engine": "unreal"}
     return {"restored": False}
 
 
@@ -856,17 +1005,87 @@ def api_projects_name_zh(req: ProjNameZhReq):
     return {"name": raw, "core": core, "zh": zh}
 
 
-@app.get("/api/assets")
-def api_assets(type: str | None = None, search: str = "", offset: int = 0, limit: int = 200):
+# ---------- 资源列表索引（按类型 / 小写名称），避免每次请求全表推导 ----------
+
+_asset_index_cache: dict = {}
+_asset_order_cache: "OrderedDict[tuple, list[int]]" = OrderedDict()
+_asset_order_lock = threading.Lock()
+_LOWER_INDEX_LIMIT = 400_000     # 超过这个量级不再额外建小写索引，改为现算，控制内存
+
+
+def _assets_index() -> dict:
+    """给当前清单建 (type -> [下标]) 与 小写 "name\\0container" 数组；清单换了一代就重建。"""
     items = _state["assets"]
-    if type:
-        items = [a for a in items if a["type"] == type]
+    key = (id(items), len(items))
+    if _asset_index_cache.get("key") == key:
+        return _asset_index_cache
+    by_type: dict[str, list[int]] = {}
+    lower: list[str] | None = [] if len(items) <= _LOWER_INDEX_LIMIT else None
+    for i, a in enumerate(items):
+        by_type.setdefault(a["type"], []).append(i)
+        if lower is not None:
+            lower.append((a.get("name") or "").lower() + "\x00" + (a.get("container") or "").lower())
+    _asset_index_cache.clear()
+    # 记住 items 引用：避免旧清单被回收后 id 被新清单复用，索引误判为同一代
+    _asset_index_cache.update({"key": key, "items": items, "by_type": by_type, "lower": lower})
+    with _asset_order_lock:
+        _asset_order_cache.clear()
+    return _asset_index_cache
+
+
+def _sorted_order(order: list[int], sort: str, desc: bool, scope: tuple = ()) -> list[int]:
+    """按 name（忽略大小写）/ size 排序。大列表按 (清单代, 键, 方向, 过滤条件) 缓存，翻页不重复排序。"""
+    if not sort or sort not in ("name", "size", "type"):
+        return order
+    items = _state["assets"]
+    big = len(order) > 20000
+    ck = (id(items), len(items), sort, desc, scope)
+    if big:
+        with _asset_order_lock:
+            hit = _asset_order_cache.get(ck)
+            if hit is not None:
+                _asset_order_cache.move_to_end(ck)
+                return hit
+    if sort == "name":
+        keyed = sorted(order, key=lambda i: (items[i].get("name") or "").lower(), reverse=desc)
+    elif sort == "type":
+        keyed = sorted(order, key=lambda i: (items[i].get("type") or "", (items[i].get("name") or "").lower()),
+                       reverse=desc)
+    else:
+        keyed = sorted(order, key=lambda i: items[i].get("size") or 0, reverse=desc)
+    if big:
+        with _asset_order_lock:
+            _asset_order_cache[ck] = keyed
+            while len(_asset_order_cache) > 3:
+                _asset_order_cache.popitem(last=False)
+    return keyed
+
+
+@app.get("/api/assets")
+def api_assets(type: str | None = None, search: str = "", offset: int = 0, limit: int = 200,
+               sort: str = "", dir: int = 1):
+    """资源列表。sort/dir 在后端整体排序，不再只排当前页。"""
+    items = _state["assets"]
+    idx = _assets_index()
     if search:
-        s = search.lower()
-        items = [a for a in items if s in a["name"].lower() or s in a["container"].lower()]
-    page = items[offset:offset + limit]
+        s = search.strip().lower()
+        low = idx["lower"]
+        if low is not None:
+            order = [i for i, txt in enumerate(low) if s in txt]
+        else:
+            order = [i for i, a in enumerate(items)
+                     if s in (a.get("name") or "").lower() or s in (a.get("container") or "").lower()]
+        if type:
+            order = [i for i in order if items[i]["type"] == type]
+    elif type:
+        order = idx["by_type"].get(type, [])
+    else:
+        order = range(len(items))
+    order = _sorted_order(order if isinstance(order, list) else list(order), sort, dir < 0,
+                         (type or "", search.strip().lower()))
+    page = [items[i] for i in order[offset:offset + max(0, limit)]]
     _attach_zh(page, allow_online=False)   # 列表只走离线词典，保证翻页不卡
-    return {"total": len(items), "items": page}
+    return {"total": len(order), "items": page}
 
 
 # ---------- CG 画廊（大图候选，复用元数据，无需解码） ----------
@@ -1218,11 +1437,142 @@ def _font_bytes(blob: bytes) -> tuple[bytes, str]:
 
 IMAGE_TYPES = ("Texture2D", "Sprite", "Cubemap")
 UE_IMAGE_TYPES = ("Texture2D", "TextureCube", "Texture2DArray", "VolumeTexture")
-THUMB_DIR = CACHE_DIR / "thumbs"
-THUMB_DIR.mkdir(exist_ok=True)
+
+# 解码版本：改了解码 / 材质逻辑就 bump，旧图自动失效（不用让用户手动清缓存）
+PREVIEW_CACHE_VERSION = "v1"
+THUMB_CACHE_VERSION = "v1"
+
+THUMB_DIR = CACHE_DIR / "thumbs" / THUMB_CACHE_VERSION
+THUMB_DIR.mkdir(parents=True, exist_ok=True)
 # 预览 PNG / GLB 按项目分目录：文件名里的 aid 只在当前项目内唯一，混在一起会串项目
-PREVIEW_DIR = CACHE_DIR / "previews"
-PREVIEW_DIR.mkdir(exist_ok=True)
+PREVIEW_ROOT = CACHE_DIR / "previews"
+PREVIEW_DIR = PREVIEW_ROOT / PREVIEW_CACHE_VERSION
+PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
+# 旧版本的 previews/<项目指纹>/ 已不再读取：清掉，避免死文件继续占盘
+try:
+    for _old in PREVIEW_ROOT.iterdir():
+        if _old.is_dir() and _old.name != PREVIEW_CACHE_VERSION:
+            shutil.rmtree(_old, ignore_errors=True)
+except OSError:
+    pass
+
+SETTINGS_FILE = CACHE_DIR / "settings.json"
+_settings_cache: dict = {}
+_settings_lock = threading.Lock()
+PREVIEW_BUDGET_DEFAULT_MB = 5120      # 预览缓存总上限（默认 5GB）
+_preview_bytes = -1                    # -1 = 未统计；写入/淘汰时增量维护
+
+
+def _load_settings() -> dict:
+    global _settings_cache
+    with _settings_lock:
+        if not _settings_cache:
+            try:
+                _settings_cache = json.loads(SETTINGS_FILE.read_text(encoding="utf-8")) or {}
+            except (OSError, ValueError):
+                _settings_cache = {}
+        return dict(_settings_cache)
+
+
+def _save_settings(patch: dict) -> dict:
+    global _settings_cache
+    with _settings_lock:
+        cur = dict(_settings_cache)
+        cur.update(patch)
+        _settings_cache = cur
+        try:
+            SETTINGS_FILE.write_text(json.dumps(cur, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
+        return dict(cur)
+
+
+def _preview_budget_bytes() -> int:
+    s = _load_settings()
+    mb = s.get("preview_budget_mb")
+    try:
+        mb = int(mb) if mb is not None else PREVIEW_BUDGET_DEFAULT_MB
+    except (TypeError, ValueError):
+        mb = PREVIEW_BUDGET_DEFAULT_MB
+    return max(256, mb) * 1024 * 1024
+
+
+def _preview_usage(force: bool = False) -> int:
+    """预览缓存已用字节（只在写入/淘汰时增量更新，避免每次都被全量扫描拖慢）。"""
+    global _preview_bytes
+    if _preview_bytes < 0 or force:
+        total = 0
+        for f in PREVIEW_DIR.rglob("*"):
+            try:
+                if f.is_file():
+                    total += f.stat().st_size
+            except OSError:
+                pass
+        _preview_bytes = total
+    return _preview_bytes
+
+
+def _buf_preview(nbytes: int):
+    global _preview_bytes
+    if _preview_bytes >= 0:
+        _preview_bytes = max(0, _preview_bytes + nbytes)
+
+
+def _touch(path: Path):
+    """LRU：命中时把 mtime 往后推（10 分钟内不重复写，省 IO）。"""
+    try:
+        st = path.stat()
+        now = time.time()
+        if now - st.st_mtime > 600:
+            os.utime(path, (now, now))
+    except OSError:
+        pass
+
+
+def enforce_preview_budget():
+    """超过上限就按最久未访问（mtime 最老）淘汰到 90%，避免预览缓存无限膨胀。"""
+    global _preview_bytes
+    budget = _preview_budget_bytes()
+    used = _preview_usage()
+    if used <= budget:
+        return 0
+    files = []
+    for f in PREVIEW_DIR.rglob("*"):
+        try:
+            if f.is_file():
+                st = f.stat()
+                files.append((st.st_mtime, st.st_size, f))
+        except OSError:
+            pass
+    files.sort(key=lambda x: x[0])
+    target = int(budget * 0.9)
+    freed = 0
+    for _, size, f in files:
+        if used - freed <= target:
+            break
+        try:
+            f.unlink()
+            freed += size
+        except OSError:
+            pass
+    _preview_bytes = max(0, used - freed)
+    return freed
+
+
+def _preview_write(path: Path, data: bytes):
+    """写预览缓存并维护容量计数（超预算时淘汰老文件）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existed = 0
+    try:
+        existed = path.stat().st_size
+    except OSError:
+        pass
+    path.write_bytes(data)
+    _buf_preview(len(data) - existed)
+    try:
+        enforce_preview_budget()
+    except Exception:
+        pass
 
 
 def _proj_tag(path: str = "") -> str:
@@ -1240,6 +1590,9 @@ def _preview_dir(path: str = "") -> Path:
 # 旧版本把预览 PNG/GLB 直接扔在 .cache 根目录（跨项目同名会串），启动时清一次
 try:
     for _legacy in list(CACHE_DIR.glob("*.png")) + list(CACHE_DIR.glob("*.glb")):
+        _legacy.unlink(missing_ok=True)
+    # 缩略图从 thumbs/*.png 升级为 thumbs/<版本>/<xx>/*.png，旧的平铺文件清掉
+    for _legacy in (CACHE_DIR / "thumbs").glob("*.png"):
         _legacy.unlink(missing_ok=True)
 except OSError:
     pass
@@ -1314,7 +1667,8 @@ def api_thumbnail(aid: int):
     if meta["type"] not in IMAGE_TYPES:
         raise HTTPException(400, "非图片资源")
     key = hashlib.md5(_asset_key(meta).encode("utf-8")).hexdigest()[:16]
-    png = THUMB_DIR / f"{key}.png"
+    png = THUMB_DIR / key[:2] / f"{key}.png"
+    png.parent.mkdir(parents=True, exist_ok=True)
     if not png.exists():
         with _thumb_sem:
             if not png.exists():
@@ -1329,6 +1683,8 @@ def api_thumbnail(aid: int):
                 buf = io.BytesIO()
                 img.save(buf, format="PNG")
                 png.write_bytes(buf.getvalue())
+    else:
+        _touch(png)
     return FileResponse(png, media_type="image/png")
 
 
@@ -1531,7 +1887,9 @@ def api_preview(aid: int, refresh: bool = False, textured: bool = False, exclude
     if tname in ("Texture2D", "Sprite", "Cubemap"):
         png = cache_key.with_suffix(".png")
         if not png.exists():
-            png.write_bytes(_texture_png(data))
+            _preview_write(png, _texture_png(data))
+        else:
+            _touch(png)
         return FileResponse(png, media_type="image/png")
 
     if tname == "Mesh":
@@ -1552,13 +1910,17 @@ def api_preview(aid: int, refresh: bool = False, textured: bool = False, exclude
             tex = _preview_dir() / f"{aid}_{reader.path_id}_tex.glb"
             if refresh or not tex.exists():
                 try:
-                    tex.write_bytes(mesh_to_glb_textured(_load_env_deps(meta["file_path"]), reader))
+                    _preview_write(tex, mesh_to_glb_textured(_load_env_deps(meta["file_path"]), reader))
                 except ValueError as e:
                     raise HTTPException(404, str(e))
+            else:
+                _touch(tex)
             return FileResponse(tex, media_type="model/gltf-binary")
         glb = cache_key.with_suffix(".glb")
         if not glb.exists():
-            glb.write_bytes(mesh_to_glb(data))
+            _preview_write(glb, mesh_to_glb(data))
+        else:
+            _touch(glb)
         return FileResponse(glb, media_type="model/gltf-binary")
 
     if tname == "Character":
@@ -1577,7 +1939,9 @@ def api_preview(aid: int, refresh: bool = False, textured: bool = False, exclude
         suffix = "_tex.glb" if textured else "_plain.glb"
         glb = _preview_dir() / f"{aid}_{reader.path_id}{_exclude_tag(ex)}{_mat_tag(mhide, mswap)}{suffix}"
         if refresh or not glb.exists():
-            glb.write_bytes(build_char())
+            _preview_write(glb, build_char())
+        else:
+            _touch(glb)
         return FileResponse(glb, media_type="model/gltf-binary")
 
     if tname == "AnimationClip":
@@ -1585,7 +1949,9 @@ def api_preview(aid: int, refresh: bool = False, textured: bool = False, exclude
         if glb_bytes:
             glb = cache_key.with_suffix(".glb")
             if not glb.exists():
-                glb.write_bytes(glb_bytes)
+                _preview_write(glb, glb_bytes)
+            else:
+                _touch(glb)
             return FileResponse(glb, media_type="model/gltf-binary")
         return {"humanoid": True, "info": animation_info(data),
                 "note": "Humanoid 肌肉动画，暂以数据形式导出"}
@@ -2025,8 +2391,10 @@ def api_character_anim(aid: int, clip: int, textured: bool = False,
         cache = (_preview_dir() /
                  f"{aid}_{reader.path_id}_anim{clip}{_exclude_tag(ex)}{_mat_tag(mhide, mswap)}{suffix}.glb")
         if refresh or not cache.exists():
-            cache.write_bytes(character_to_glb(env, reader, textured=textured, clip=clip_data,
-                                               exclude=ex, mat_hide=mhide, mat_swap=_swap_readers(mswap)))
+            _preview_write(cache, character_to_glb(env, reader, textured=textured, clip=clip_data,
+                                                   exclude=ex, mat_hide=mhide, mat_swap=_swap_readers(mswap)))
+        else:
+            _touch(cache)
         if format == "glb" and not out_dir:
             return FileResponse(cache, media_type="model/gltf-binary")
         return respond(cache.read_bytes(), pl)
@@ -3250,8 +3618,26 @@ def _cache_projects():
 def api_cache_info():
     cats = _cache_categories()
     tn, tb = _path_usage(CACHE_DIR)
+    budget = _preview_budget_bytes()
     return {"categories": cats, "projects": _cache_projects(), "dir": str(CACHE_DIR),
-            "total": {"files": tn, "size": tb}}
+            "total": {"files": tn, "size": tb},
+            "preview_budget": {"used": _preview_usage(), "budget": budget,
+                               "budget_mb": budget // (1024 * 1024)},
+            "instance": INSTANCE}
+
+
+class CacheBudgetReq(BaseModel):
+    preview_budget_mb: int
+
+
+@app.post("/api/cache/budget")
+def api_cache_budget(req: CacheBudgetReq):
+    """预览缓存上限（MB），改完立即按新上限淘汰一次。"""
+    mb = max(256, min(int(req.preview_budget_mb or 0), 1024 * 1024))
+    _save_settings({"preview_budget_mb": mb})
+    freed = enforce_preview_budget()
+    return {"ok": True, "preview_budget_mb": mb, "freed": freed,
+            "used": _preview_usage(force=True)}
 
 
 class CacheCleanReq(BaseModel):

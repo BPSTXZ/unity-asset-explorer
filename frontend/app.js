@@ -608,13 +608,28 @@ function renderTypeList(counts) {
   }
 }
 
-// ---------------- 资源列表（全量加载元数据，排序后分页渲染） ----------------
+// ---------------- 资源列表（后端分页 + 后端排序，只取当前页元数据） ----------------
+async function fetchPage(page) {
+  const params = new URLSearchParams({
+    offset: page * PAGE_SIZE, limit: PAGE_SIZE, search: state.search,
+  });
+  if (state.typeFilter) params.set('type', state.typeFilter);
+  if (state.sortKey) { params.set('sort', state.sortKey); params.set('dir', String(state.sortDir)); }
+  const d = await (await api('/api/assets?' + params)).json();
+  return { items: d.items || [], total: d.total || 0 };
+}
 async function loadAssets() {
   if (state.favMode) { applyFavList(); return; }
-  const params = new URLSearchParams({ offset: 0, limit: 1000000, search: state.search });
-  if (state.typeFilter) params.set('type', state.typeFilter);
-  const d = await (await api('/api/assets?' + params)).json();
-  state.items = d.items; state.total = d.total;
+  const pages = Math.max(1, Math.ceil((state.total || 1) / PAGE_SIZE));
+  state.page = Math.min(state.page, pages - 1);
+  const d = await fetchPage(state.page);
+  if (d.items.length === 0 && state.page > 0) {   // 过滤条件变了导致页码超界，退回末页
+    state.page = Math.max(0, Math.ceil(d.total / PAGE_SIZE) - 1);
+    const d2 = await fetchPage(state.page);
+    state.items = d2.items; state.total = d2.total;
+  } else {
+    state.items = d.items; state.total = d.total;
+  }
   renderTable();
   maybeRestoreView();
 }
@@ -631,7 +646,18 @@ function applyFavList() {
   let arr = state.favorites;
   if (state.favType) arr = arr.filter(a => a.type === state.favType);
   if (q) arr = arr.filter(a => (a.alias || '').toLowerCase().includes(q) || a.name.toLowerCase().includes(q));
-  state.items = arr; state.total = arr.length;
+  if (state.sortKey) {
+    const dir = state.sortDir;
+    arr = [...arr];
+    if (state.sortKey === 'name')
+      arr.sort((a, b) => dir * a.name.localeCompare(b.name, 'zh-CN', { numeric: true, sensitivity: 'base' }));
+    else
+      arr.sort((a, b) => dir * (a.size - b.size));
+  }
+  state.total = arr.length;
+  const pages = Math.max(1, Math.ceil(arr.length / PAGE_SIZE));
+  state.page = Math.min(state.page, pages - 1);
+  state.items = arr.slice(state.page * PAGE_SIZE, (state.page + 1) * PAGE_SIZE);
   renderTable();
 }
 function extraText(a) {
@@ -646,18 +672,8 @@ function extraText(a) {
   return '';
 }
 let selRow = null;
-function sortedItems() {
-  if (!state.sortKey) return state.items;
-  const dir = state.sortDir;
-  const arr = [...state.items];
-  if (state.sortKey === 'name')
-    arr.sort((a, b) => dir * a.name.localeCompare(b.name, 'zh-CN', { numeric: true, sensitivity: 'base' }));
-  else
-    arr.sort((a, b) => dir * (a.size - b.size));
-  return arr;
-}
 function pageItems() {
-  return sortedItems().slice(state.page * PAGE_SIZE, (state.page + 1) * PAGE_SIZE);
+  return state.items;
 }
 function bindSort(thId, key) {
   $(thId).onclick = () => {
@@ -669,7 +685,7 @@ function bindSort(thId, key) {
     }
     state.page = 0;
     $('assetTableWrap').scrollTop = 0;
-    renderTable();
+    loadAssets();
   };
 }
 bindSort('thName', 'name');
@@ -720,20 +736,20 @@ function selectAsset(a) {
   showPreview(a);
   scheduleViewSave();
 }
-function navigateList(dir) {
+async function navigateList(dir) {
   const items = pageItems();
   if (!items.length) return;
   const idx = items.findIndex(x => x.id === state.current?.id);
   const ni = idx === -1 ? (dir > 0 ? 0 : items.length - 1) : idx + dir;
   if (ni < 0) {
     if (state.page === 0) return;
-    state.page--; renderTable();
+    state.page--; await loadAssets();
     const prev = pageItems();
-    selectAsset(prev[prev.length - 1]);
+    if (prev.length) selectAsset(prev[prev.length - 1]);
   } else if (ni >= items.length) {
     if (state.page >= Math.ceil(state.total / PAGE_SIZE) - 1) return;
-    state.page++; renderTable();
-    selectAsset(pageItems()[0]);
+    state.page++; await loadAssets();
+    if (pageItems().length) selectAsset(pageItems()[0]);
   } else {
     selectAsset(items[ni]);
   }
@@ -788,8 +804,8 @@ function renderTable() {
   wrap.scrollTop = scroll;
   $('checkAll').checked = items.every(a => state.selected.has(a.id));
 }
-$('btnPrev').onclick = () => { state.page--; $('assetTableWrap').scrollTop = 0; renderTable(); };
-$('btnNext').onclick = () => { state.page++; $('assetTableWrap').scrollTop = 0; renderTable(); };
+$('btnPrev').onclick = () => { state.page--; $('assetTableWrap').scrollTop = 0; loadAssets(); };
+$('btnNext').onclick = () => { state.page++; $('assetTableWrap').scrollTop = 0; loadAssets(); };
 $('checkAll').onclick = (ev) => {
   for (const a of pageItems()) ev.target.checked ? state.selected.add(a.id) : state.selected.delete(a.id);
   renderTable(); updateExportButtons();
@@ -3146,8 +3162,26 @@ async function refreshCacheInfo() {
   catch (e) { $('cacheList').innerHTML = `<div class="parts-empty">读取失败：${esc(e.message)}</div>`; }
 }
 function renderCacheInfo(info) {
+  const pb = info.preview_budget || {};
+  const used = Math.round((pb.used || 0) / 1048576);
   $('cacheTotal').innerHTML =
-    `目录 <code>${esc(info.dir)}</code><br>共占用 <b>${fmtSize(info.total.size)}</b> · ${info.total.files} 个文件`;
+    `目录 <code>${esc(info.dir)}</code><br>共占用 <b>${fmtSize(info.total.size)}</b> · ${info.total.files} 个文件` +
+    `<div class="cache-budget">预览缓存 <b>${fmtSize(pb.used || 0)}</b> / 上限 ` +
+    `<input id="cacheBudgetMb" class="cache-budget-input" type="number" min="256" step="256" ` +
+    `value="${pb.budget_mb || 5120}" title="超过上限会自动淘汰最久没看的预览"> MB ` +
+    `<button id="btnCacheBudget" class="btn small ghost">保存</button>` +
+    `<span class="cache-hint">超过上限时按最久未访问自动淘汰${used ? `（现在 ${used} MB）` : ''}</span></div>`;
+  const btnBudget = $('btnCacheBudget');
+  if (btnBudget) btnBudget.onclick = async () => {
+    const v = parseInt($('cacheBudgetMb').value, 10);
+    if (!v || v < 256) return toast('上限至少 256 MB', true);
+    btnBudget.disabled = true;
+    try {
+      const d = await (await postJson('/api/cache/budget', { preview_budget_mb: v })).json();
+      toast(d.freed ? `已设为 ${v} MB，释放 ${fmtSize(d.freed)}` : `已设为 ${v} MB`);
+      await refreshCacheInfo();
+    } catch (e) { toast('保存失败：' + e.message, true); btnBudget.disabled = false; }
+  };
   renderCacheProjects(info.projects || []);
   const box = $('cacheList');
   box.innerHTML = '';
