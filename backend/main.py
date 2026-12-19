@@ -1063,8 +1063,8 @@ def _sorted_order(order: list[int], sort: str, desc: bool, scope: tuple = ()) ->
 
 @app.get("/api/assets")
 def api_assets(type: str | None = None, search: str = "", offset: int = 0, limit: int = 200,
-               sort: str = "", dir: int = 1):
-    """资源列表。sort/dir 在后端整体排序，不再只排当前页。"""
+               sort: str = "", dir: int = 1, ids_only: bool = False):
+    """资源列表。sort/dir 在后端整体排序，不再只排当前页；ids_only 只回 id（导出当前筛选用）。"""
     items = _state["assets"]
     idx = _assets_index()
     if search:
@@ -1083,6 +1083,8 @@ def api_assets(type: str | None = None, search: str = "", offset: int = 0, limit
         order = range(len(items))
     order = _sorted_order(order if isinstance(order, list) else list(order), sort, dir < 0,
                          (type or "", search.strip().lower()))
+    if ids_only:
+        return {"total": len(order), "ids": [items[i]["id"] for i in order]}
     page = [items[i] for i in order[offset:offset + max(0, limit)]]
     _attach_zh(page, allow_online=False)   # 列表只走离线词典，保证翻页不卡
     return {"total": len(order), "items": page}

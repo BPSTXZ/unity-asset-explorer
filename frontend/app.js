@@ -2990,10 +2990,10 @@ async function pickExportDir() {
 }
 $('btnExportSelected').onclick = () => openExportDialog([...state.selected]);
 $('btnExportAll').onclick = async () => {
-  const params = new URLSearchParams({ offset: 0, limit: 1000000, search: state.search });
+  const params = new URLSearchParams({ search: state.search, ids_only: '1' });
   if (state.typeFilter) params.set('type', state.typeFilter);
   const d = await (await api('/api/assets?' + params)).json();
-  openExportDialog(d.items.map(a => a.id));
+  openExportDialog(d.ids || []);
 };
 $('btnExportClose').onclick = () => { $('exportDialog').classList.add('hidden'); clearTimeout(state.exportTimer); };
 $('btnOpenExports').onclick = async () => {
